@@ -1,1 +1,68 @@
-# embroidery-studio
+# Embroidery Studio
+
+A Windows desktop app for creating machine embroidery designs. Draw stitches, shapes and text, or auto-digitize a logo. Then watch a stitch-out simulation and export a file your embroidery machine can read.
+
+![icon](assets/icon.png)
+
+## Features
+
+| Area | What you get |
+|---|---|
+| **Stitch types** | Running stitch (single or triple "bean"), satin column with underlay and pull compensation, tatami fill with angle, density, underlay and staggered stitch offsets |
+| **Drawing tools** | Polyline, satin path, freeform fill shape, rectangle, ellipse, star, heart, text (any installed Windows font) |
+| **Auto-digitize** | Import PNG/JPG/BMP/GIF/TIFF and reduce it to 1–12 thread colours. Background removal and speckle cleanup included. |
+| **Editing** | Select, move, reshape points, resize, rotate, mirror, center, duplicate, sewing order, undo/redo, per-object properties |
+| **Machine output** | PES (Brother/Baby Lock), DST (Tajima), JEF (Janome), EXP (Melco), VP3 (Husqvarna Viking/Pfaff), PEC, XXX (Singer), U01, plus CSV and SVG |
+| **Machine safety** | Tie-in and tie-off lock stitches, trims for long jumps, travel stitches routed inside shapes, long stitches split to suit each format, design centred on the hoop |
+| **Preview** | Thread-width stitch rendering, animated stitch-out simulation, stitch count / colours / trims / size / estimated sew time |
+| **Files** | Projects save as `.emb.json` and stay editable. Existing PES/DST/JEF/EXP/VP3/HUS/… files can be imported. |
+
+## Install on Windows
+
+**Option A: build a standalone .exe (recommended)**
+
+1. Install Python 3.10 or newer from <https://www.python.org/downloads/windows/>. Tick **"Add python.exe to PATH"**.
+2. Double-click **`build_windows.bat`**.
+3. Your app is at **`dist\EmbroideryStudio.exe`**. Copy it anywhere; the target PC doesn't need Python.
+4. *(Optional)* For a proper installer with Start-menu shortcuts, open `installer.iss` in [Inno Setup](https://jrsoftware.org/isinfo.php) and press **Compile**. This makes `dist\EmbroideryStudioSetup.exe`.
+
+**Option B: run from source.** Install Python as above, then double-click **`run.bat`**.
+
+**Option C: build in the cloud.** Push this folder to GitHub. Then run **Actions → Build Windows app** (or push a `v1.0` tag) and download `EmbroideryStudio.exe` and the installer from the run's artifacts.
+
+## Quick start
+
+1. Choose a hoop size and a thread colour on the left.
+2. Pick a tool:
+   - **Running stitch (R)**: click points, then double-click, right-click or press Enter to finish.
+   - **Satin column (S)**: click along the centre line of a border or stroke.
+   - **Fill shape (F)**, **Rectangle (B)**, **Ellipse (E)**, **Star**, **Heart**: fill an area.
+   - **Text (T)**: click where the text should go, then pick a font and letter height.
+   - **File → Import Image** auto-digitizes a logo.
+3. Select an object to adjust its row spacing, stitch length, angle, width and underlay. ▲/▼ change the sewing order.
+4. Press **F5** to watch the stitch-out.
+5. Use **Export machine file** and choose your machine's format.
+
+Mouse wheel zooms, middle-drag pans, and arrow keys nudge (Shift for fine steps). Ctrl+Z/Ctrl+Y undo and redo.
+
+## Digitizing tips
+
+- **Density:** 0.4 mm row spacing suits most fills on medium fabric. Use 0.45–0.5 for stretchy or thin fabric.
+- **Satin width:** keep satin columns between 1.5 and 8 mm. Wider satins snag, so use a fill instead.
+- **Text:** letters under about 6 mm tall are hard to stitch as fills.
+- **Images:** auto-digitizing works best on flat-colour logos. Photos need manual simplification first.
+- **Before a real garment:** always test-stitch on scrap fabric with the same stabilizer.
+
+## Project layout
+
+```
+embroidery_studio.py   GUI (Tkinter)
+design.py              objects, project files, image/text digitizing, import/export
+stitch_engine.py       stitch generation: running, satin, tatami fill, travel, lock stitches
+tests/                 pytest suite (geometry, export round-trips, digitizing)
+build_windows.bat      one-click PyInstaller build -> dist\EmbroideryStudio.exe
+installer.iss          Inno Setup installer script
+.github/workflows/     GitHub Actions build on windows-latest
+```
+
+Run the tests with `python -m pytest tests`.
