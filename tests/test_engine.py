@@ -314,3 +314,32 @@ def test_old_project_thickness_maps_to_styles():
     assert dz.EmbObject.from_dict({"kind": "run", "repeats": 5}).style() == "bold"
     assert dz.EmbObject.from_dict({"kind": "run", "line_width": 2.0}).style() == "satin"
     assert dz.EmbObject.from_dict({"kind": "run"}).style() == "run"
+
+
+def test_pes_header_marks_small_designs_as_4x4(tmp_path):
+    import struct
+    d = dz.Design(objects=[dz.EmbObject(kind="run", color="#123456", points=[(20, 30), (80, 30), (80, 70), (20, 70)],
+                                  closed=True)])
+    p = str(tmp_path / "small.pes")
+    d.export(p)
+    raw = open(p, "rb").read()
+    assert struct.unpack_from("<HH", raw, 12) == (0, 0)  # no scale-to-fit, 100x100 hoop
+    info = d.check_export(p)
+    assert info["pec_ok"] and abs(info["pec_width"] - 60) < 0.2 and abs(info["pec_height"] - 40) < 0.2
+    assert abs(info["left"] + 30) < 0.2 and abs(info["top"] + 20) < 0.2  # centred on the hoop
+    big = dz.Design(objects=[dz.EmbObject(kind="run", color="#123456", points=[(0, 0), (120, 0), (120, 150)])])
+    p2 = str(tmp_path / "big.pes")
+    big.export(p2)
+    assert struct.unpack_from("<HH", open(p2, "rb").read(), 12) == (0, 1)
+
+
+def test_fit_to_shrinks_design_into_hoop():
+    d = dz.Design(objects=[
+        dz.EmbObject(kind="run", color="#000000", points=[(0, 0), (150, 0), (150, 60)]),
+        dz.EmbObject(kind="satin", color="#ff0000", points=[(10, 80), (140, 80)], width=4),
+    ])
+    assert d.stats()["width"] > 100
+    f = d.fit_to(99, 99)
+    st = d.stats()
+    assert f < 1 and st["width"] <= 99 and st["height"] <= 99 and st["width"] > 90
+    assert d.fit_to(99, 99) == 1.0

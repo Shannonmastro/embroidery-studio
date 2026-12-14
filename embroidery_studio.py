@@ -27,7 +27,7 @@ STITCH_LENGTH_PRESETS = (("Short", 1.5), ("Normal", 2.5), ("Long", 4.0))
 
 
 HOOPS = {
-    "4 x 4 in (100 x 100 mm)": (100, 100),
+    "4 x 4 in (100 x 100 mm) - SE700": (100, 100),
     "5 x 7 in (130 x 180 mm)": (130, 180),
     "6 x 10 in (160 x 260 mm)": (160, 260),
     "8 x 8 in (200 x 200 mm)": (200, 200),
@@ -1745,21 +1745,50 @@ class App:
         if ext not in {e for _, e in dz.EXPORT_FORMATS}:
             messagebox.showerror(APP_NAME, f"Unsupported format: .{ext}")
             return
+        s = self.design.stats()
+        hw, hh = self.design.hoop_w, self.design.hoop_h
+        if s["width"] > hw + 0.05 or s["height"] > hh + 0.05:
+            ans = messagebox.askyesnocancel(
+                APP_NAME,
+                f"The design is {s['width']:.1f} × {s['height']:.1f} mm, but the selected hoop is "
+                f"{hw:g} × {hh:g} mm.\n\nThe machine will refuse it or sew only part of it.\n\n"
+                f"Shrink the design to fit the hoop before exporting?\n"
+                f"(Yes = shrink, No = export as it is, Cancel = stop)")
+            if ans is None:
+                return
+            if ans:
+                self.snapshot()
+                self.design.fit_to(hw - 1.0, hh - 1.0)
+                self.invalidate()
+                self.refresh_all()
         try:
             self.root.config(cursor="watch")
             self.root.update()
             self.design.export(path)
+            info = self.design.check_export(path)
         except Exception as ex:
             messagebox.showerror(APP_NAME, f"Export failed:\n{ex}")
             return
         finally:
             self.root.config(cursor="")
         s = self.design.stats()
-        warn = ""
-        if s["width"] > self.design.hoop_w or s["height"] > self.design.hoop_h:
-            warn = "\n\n⚠ The design is larger than the selected hoop."
-        messagebox.showinfo(APP_NAME, f"Exported {os.path.basename(path)}\n\n{s['stitches']:,} stitches, "
-                                      f"{s['colors']} colours, {s['width']:.1f} × {s['height']:.1f} mm{warn}")
+        lines = [f"Exported {os.path.basename(path)}", "",
+                 f"Design: {s['width']:.1f} × {s['height']:.1f} mm, {s['stitches']:,} stitches, {s['colors']} colours",
+                 f"File read back: {info['width']:.1f} × {info['height']:.1f} mm, centred on the hoop"]
+        problem = abs(info["width"] - s["width"]) > 0.5 or abs(info["height"] - s["height"]) > 0.5
+        if "pec_width" in info:
+            lines.append(f"Brother machine data: {info['pec_width']:.1f} × {info['pec_height']:.1f} mm, "
+                         f"{info['pec_stitches']:,} stitches")
+            problem |= (not info["pec_ok"] or abs(info["pec_width"] - s["width"]) > 0.5
+                        or abs(info["pec_height"] - s["height"]) > 0.5)
+        if s["width"] > hw + 0.05 or s["height"] > hh + 0.05:
+            lines += ["", f"⚠ The design is larger than the selected {hw:g} × {hh:g} mm hoop."]
+        if problem:
+            lines += ["", "⚠ The file read back does not match the design. Please report this."]
+            messagebox.showwarning(APP_NAME, "\n".join(lines))
+        else:
+            lines += ["", "Your machine should show the same size on its screen."]
+            messagebox.showinfo(APP_NAME, "\n".join(lines))
 
     def quit(self):
         if self.confirm_discard():

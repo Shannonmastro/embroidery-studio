@@ -56,6 +56,15 @@ Mouse wheel zooms, middle-drag pans, and arrow keys nudge (Shift for fine steps)
 With the Select tool, Ctrl+click a point of a curve to switch it between smooth and a sharp corner.
 **View → Dark Mode** switches the theme (remembered between launches). **View → Fabric Colour** previews the design on coloured fabric.
 
+## Brother 4x4 machines (SE600, SE700, PE535 ...)
+
+These machines can only sew a design up to 100 x 100 mm.
+
+- Choose the **4 x 4 in (100 x 100 mm)** hoop before you design.
+- When you export, the app checks the size. If the design is too big, it offers to shrink it to fit.
+- After exporting, the app reads the file back and shows the size the machine will see. The size on the machine's screen should match.
+- `samples/hoop_test_60x40mm.pes` is a 60 x 40 mm box with the word TEST in it. Stitch it on scrap fabric to check that a file loads at full size and sews in the centre of the hoop.
+
 ## Digitizing tips
 
 - **Density:** 0.4 mm row spacing suits most fills on medium fabric. Use 0.45–0.5 for stretchy or thin fabric.

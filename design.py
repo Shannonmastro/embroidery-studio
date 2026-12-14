@@ -327,6 +327,32 @@ class Design:
             out.append((color, cmds))
         return out
 
+    def fit_to(self, max_w: float, max_h: float) -> float:
+        """Shrink every visible object together so the stitched design fits max_w x max_h mm.
+
+        Returns the scale factor used (1.0 when the design already fits)."""
+        st = self.stats()
+        if not st["stitches"] or (st["width"] <= max_w and st["height"] <= max_h):
+            return 1.0
+        factor = 1.0
+        for _ in range(4):  # satin/fill widths do not scale exactly with outlines: repeat until it fits
+            st = self.stats()
+            if st["width"] <= max_w and st["height"] <= max_h:
+                break
+            f = min(max_w / max(st["width"], 1e-6), max_h / max(st["height"], 1e-6)) * 0.995
+            pts = [(k[1], k[2]) for _, c in self.color_runs() for k in c]
+            cx = (min(p[0] for p in pts) + max(p[0] for p in pts)) / 2
+            cy = (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2
+            for o in self.objects:
+                if not o.visible:
+                    continue
+                x0, y0, x1, y1 = o.bbox()
+                ox, oy = (x0 + x1) / 2, (y0 + y1) / 2
+                o.scale(f)
+                o.move((cx - ox) * (1 - f), (cy - oy) * (1 - f))
+            factor *= f
+        return factor
+
     def stats(self) -> Dict[str, float]:
         runs = self.color_runs()
         stitches = sum(1 for _, c in runs for k in c if k[0] == "stitch")
@@ -395,6 +421,93 @@ class Design:
         pat = self.to_pattern()
         # long stitches/jumps are split automatically to suit each machine format
         pe.write(pat, path, {"max_stitch": 121, "max_jump": 121, "full_jump": True})
+        if path.lower().endswith(".pes"):
+            fix_pes_header(path, self.hoop_w, self.hoop_h)
+
+    def check_export(self, path: str) -> dict:
+        """Read an exported file back the way a machine would and report what it contains."""
+        import pyembroidery as pe
+        pat = pe.read(path)
+        if pat is None or not pat.stitches:
+            raise ValueError("The exported file could not be read back.")
+        xs = [s[0] for s in pat.stitches if s[2] & 0xFF == pe.STITCH]
+        ys = [s[1] for s in pat.stitches if s[2] & 0xFF == pe.STITCH]
+        info = {"width": (max(xs) - min(xs)) / 10.0, "height": (max(ys) - min(ys)) / 10.0,
+                "stitches": len(xs), "colors": pat.count_color_changes() + 1,
+                "left": min(xs) / 10.0, "right": max(xs) / 10.0, "top": min(ys) / 10.0, "bottom": max(ys) / 10.0}
+        if path.lower().endswith((".pes", ".pec")):
+            info.update(pec_extents(path))
+        return info
+
+
+PES_SMALL_HOOP = (100.0, 100.0)  # 4x4 in field: Brother SE/PE/Innov-is small machines
+
+
+def fix_pes_header(path: str, hoop_w: float, hoop_h: float) -> None:
+    """Make the PES v1 header describe the design honestly.
+
+    pyembroidery always marks a PES file as a 130 x 180 mm (5x7) design with
+    "scale to fit" switched on.  Brother 4x4 machines (SE600/SE700, PE535, ...)
+    can only sew 100 x 100 mm, so a design that fits that field is marked as a
+    100 x 100 design, never scaled, and positioned in the centre of that hoop.
+    """
+    import struct
+    data = bytearray(open(path, "rb").read())
+    if data[:8] != b"#PES0001":
+        return
+    pec = struct.unpack_from("<I", data, 8)[0]
+    w, h = struct.unpack_from("<HH", data, pec + 512 + 8)  # PEC block: design size in 0.1 mm
+    small = w <= PES_SMALL_HOOP[0] * 10 and h <= PES_SMALL_HOOP[1] * 10
+    struct.pack_into("<HH", data, 12, 0, 0 if small else 1)  # scale to fit off; hoop 0 = 100x100, 1 = 130x180
+    if data[22:31] == b"\x07\x00CEmbOne" and struct.unpack_from("<HH", data, 18) == (0xFFFF, 0):
+        hw, hh = (1000, 1000) if small else (1300, 1800)
+        seg = 31 + 16 + 16  # 8 bounds shorts, then the 2x2 matrix, then translation x/y
+        struct.pack_into("<ff", data, seg, 350 + hw / 2 - w / 2, 100 + h + hh / 2 - h / 2)
+    open(path, "wb").write(bytes(data))
+
+
+def pec_extents(path: str) -> dict:
+    """Decode the PEC stitch block (the part Brother machines actually sew) of a .pes/.pec file."""
+    import struct
+    data = open(path, "rb").read()
+    if data[:4] == b"#PES":
+        pec = struct.unpack_from("<I", data, 8)[0]
+    elif data[:8] == b"#PEC0001":
+        pec = 8
+    else:
+        return {}
+    blk = pec + 512
+    hdr_w, hdr_h = struct.unpack_from("<HH", data, blk + 8)
+    i, x, y, n, end = blk + 16, 0, 0, 0, False
+    xs, ys = [], []
+    while i < len(data):
+        b = data[i]
+        if b == 0xFF:
+            end = True
+            break
+        if b == 0xFE and i + 1 < len(data) and data[i + 1] == 0xB0:
+            i += 3
+            continue
+        vals = []
+        for _ in range(2):
+            b = data[i]
+            if b & 0x80:
+                v = ((b & 0x0F) << 8) | data[i + 1]
+                vals.append((v - 0x1000 if v > 0x7FF else v, b & 0x30))
+                i += 2
+            else:
+                vals.append((b - 0x80 if b >= 0x40 else b, 0))
+                i += 1
+        x += vals[0][0]
+        y += vals[1][0]
+        if not (vals[0][1] or vals[1][1]):
+            n += 1
+            xs.append(x)
+            ys.append(y)
+    if not xs:
+        return {"pec_ok": False}
+    return {"pec_ok": end, "pec_stitches": n, "pec_header_w": hdr_w / 10.0, "pec_header_h": hdr_h / 10.0,
+            "pec_width": (max(xs) - min(xs)) / 10.0, "pec_height": (max(ys) - min(ys)) / 10.0}
 
 
 # ---------------------------------------------------------------------------
