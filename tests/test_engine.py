@@ -140,3 +140,116 @@ def test_travel_stays_inside_or_jumps():
         for a, c in zip(b, b[1:]):
             mid = ((a[0] + c[0]) / 2, (a[1] + c[1]) / 2)
             assert not (5.5 < mid[0] < 14.5 and mid[1] < 14.5), (a, c)
+
+
+# ---------------------------------------------------------------- curves
+def test_smooth_path_passes_through_points_and_keeps_corners():
+    pts = [(0, 0), (10, 10), (20, 0), (30, 10)]
+    curve = se.smooth_path(pts, corners=[2])
+    for p in pts:
+        assert min(math.dist(p, q) for q in curve) < 0.05
+    # dense and smooth: no long straight jumps between curve points
+    assert max(math.dist(a, b) for a, b in zip(curve, curve[1:])) < 1.0
+    # the corner point is an actual vertex of the curve
+    assert any(math.dist(q, (20, 0)) < 1e-9 for q in curve)
+
+
+def test_smooth_running_stitch_even_lengths():
+    pts = [(0, 0), (15, 20), (30, 0), (45, 20)]
+    b = se.running_stitch(pts, 2.5, smooth=True)[0]
+    gaps = [math.dist(b[i], b[i + 1]) for i in range(len(b) - 1)]
+    assert max(gaps) <= 2.5 + 1e-6 and min(gaps) > 1.5
+    straight = se.running_stitch(pts, 2.5)[0]
+    assert len(b) != len(straight)  # the curve really is different from the polyline
+
+
+def test_closed_smooth_fill():
+    o = dz.EmbObject(kind="fill", points=[(0, 0), (20, 0), (20, 20), (0, 20)], smooth=True, underlay=False)
+    x0, y0, x1, y1 = o.bbox()
+    assert x1 - x0 > 19 and len(o.path_points()) > 40
+    assert o.blocks()
+
+
+# ---------------------------------------------------------------- fewer jumps
+def test_label_components():
+    a = np.zeros((20, 20), bool)
+    a[1:5, 1:5] = True
+    a[10:15, 10:15] = True
+    a[15, 15] = True          # diagonal touch joins (8-connected)
+    lab, n = se.label_components(a)
+    assert n == 2 and lab[15, 15] == lab[10, 10]
+
+
+def test_u_shape_mask_is_one_continuous_block():
+    img = Image.new("L", (300, 300), 0)
+    ImageDraw.Draw(img).polygon([(0, 0), (60, 0), (60, 240), (240, 240), (240, 0), (300, 0), (300, 300), (0, 300)],
+                                fill=255)
+    for ang in (0, 45, 90):
+        blocks = se.fill_mask(img, (0, 0), 0.1, angle=ang)
+        assert len(blocks) == 1, (ang, len(blocks))
+
+
+def test_separate_areas_sewn_one_after_another():
+    img = Image.new("L", (400, 100), 0)
+    d = ImageDraw.Draw(img)
+    for x in (0, 150, 300):
+        d.rectangle((x, 0, x + 80, 80), fill=255)
+    blocks = se.fill_mask(img, (0, 0), 0.1, angle=45)
+    assert len(blocks) == 3   # underlay + top of each square in one go: 2 jumps total
+    xs = [sum(p[0] for p in b) / len(b) for b in blocks]
+    assert xs == sorted(xs)   # nearest first, left to right
+
+
+def test_kmeans_finds_small_distinct_colours():
+    rng = np.random.default_rng(0)
+    img = np.full((200, 200, 3), 250.0)
+    img[20:40, 20:180] = (10, 10, 10)        # thin black bar
+    img[100:110, 50:60] = (200, 0, 0)        # small red patch
+    img += rng.normal(0, 4, img.shape)       # JPEG-like noise
+    c = dz.kmeans_colors(img.reshape(-1, 3), 4)
+    assert len(c) == 3                       # noise never becomes an extra colour
+    assert any(np.abs(x - (10, 10, 10)).max() < 15 for x in c)
+    assert any(np.abs(x - (200, 0, 0)).max() < 15 for x in c)
+
+
+def test_digitize_noisy_logo_has_few_jumps(tmp_path):
+    from PIL import ImageFont
+    im = Image.new("RGB", (900, 300), "white")
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((10, 10, 890, 290), radius=40, outline=(200, 0, 0), width=24)
+    d.text((450, 150), "ABC", font=ImageFont.load_default(size=150), fill=(0, 0, 0), anchor="mm")
+    p = tmp_path / "logo.jpg"
+    im.save(p, quality=55)
+    objs = dz.digitize_image(str(p), 100, 3)
+    runs = dz.Design(objects=objs).color_runs()
+    jumps = sum(1 for _, c in runs for k in c if k[0] == "jump") - len(runs)
+    assert len(runs) == 2
+    assert jumps <= 4   # frame (1 area) + three letters: at most 2 jumps, a little slack
+
+
+# ---------------------------------------------------------------- fonts, tracing image, fabric
+def test_system_fonts_named_faces():
+    fonts = dz.system_fonts(refresh=True)
+    if not fonts:
+        pytest.skip("no fonts installed")
+    name, (path, index) = next(iter(fonts.items()))
+    assert os.path.exists(path) and isinstance(index, int)
+    o = dz.text_object("Ab", (path, index), 10)
+    assert o.blocks()
+
+
+def test_background_and_fabric_saved_in_project(tmp_path):
+    pic = tmp_path / "trace.png"
+    Image.new("RGB", (400, 200), "red").save(pic)
+    d = dz.Design(fabric="#112233")
+    d.background = dz.Background.from_file(str(pic), 100, 100)
+    d.background.transparency = 70
+    assert d.background.width == pytest.approx(90) and d.background.height == pytest.approx(45)
+    d.objects.append(dz.EmbObject(kind="run", points=[(0, 0), (5, 5)]))
+    f = tmp_path / "p.emb.json"
+    d.save(str(f))
+    d2 = dz.Design.load(str(f))
+    assert d2.fabric == "#112233"
+    assert d2.background.transparency == 70 and d2.background.image.size == (400, 200)
+    # the tracing image is never stitched
+    assert d2.stats()["stitches"] == d.stats()["stitches"]

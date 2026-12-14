@@ -65,6 +65,220 @@ def _resample(pts: Sequence[Point], spacing: float) -> List[Point]:
     return out
 
 
+def _catmull_rom(pts: Sequence[Point], closed: bool, step: float) -> List[Point]:
+    """Centripetal Catmull-Rom spline through pts (no loops or cusps)."""
+    n = len(pts)
+    if n < 3:
+        return list(pts) + ([pts[0]] if closed and n else [])
+    if closed:
+        ext = [pts[-1]] + list(pts) + [pts[0], pts[1]]
+        nseg = n
+    else:
+        # mirror the end points so the curve starts and ends on them
+        p0 = (2 * pts[0][0] - pts[1][0], 2 * pts[0][1] - pts[1][1])
+        pn = (2 * pts[-1][0] - pts[-2][0], 2 * pts[-1][1] - pts[-2][1])
+        ext = [p0] + list(pts) + [pn]
+        nseg = n - 1
+    out = [ext[1]]
+    for i in range(nseg):
+        P0, P1, P2, P3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        t0 = 0.0
+        t1 = t0 + max(_dist(P0, P1), 1e-6) ** 0.5
+        t2 = t1 + max(_dist(P1, P2), 1e-6) ** 0.5
+        t3 = t2 + max(_dist(P2, P3), 1e-6) ** 0.5
+        k = max(2, math.ceil(_dist(P1, P2) * 1.3 / step))
+        for j in range(1, k + 1):
+            t = t1 + (t2 - t1) * j / k
+
+            def lerp(A, B, ta, tb):
+                if tb - ta < 1e-12:
+                    return A
+                fa, fb = (tb - t) / (tb - ta), (t - ta) / (tb - ta)
+                return (A[0] * fa + B[0] * fb, A[1] * fa + B[1] * fb)
+            A1, A2, A3 = lerp(P0, P1, t0, t1), lerp(P1, P2, t1, t2), lerp(P2, P3, t2, t3)
+            B1, B2 = lerp(A1, A2, t0, t2), lerp(A2, A3, t1, t3)
+            out.append(lerp(B1, B2, t1, t2))
+    return out
+
+
+def smooth_path(points: Sequence[Point], closed: bool = False, corners: Iterable[int] = (),
+                step: float = 0.5) -> List[Point]:
+    """Smooth curve through the points, keeping sharp corners at the given indices.
+
+    Returns a dense polyline (about one point per `step` mm). For a closed path
+    the first point is not repeated at the end.
+    """
+    pts = list(points)
+    n = len(pts)
+    if n < 3:
+        return pts
+    cs = sorted({i % n for i in corners})
+    if closed and not cs:
+        out = _catmull_rom(pts, True, step)
+        return out[:-1]
+    if closed:
+        # start at a corner and treat the loop as an open path back to it
+        pts = pts[cs[0]:] + pts[:cs[0]] + [pts[cs[0]]]
+        cs = sorted({(i - cs[0]) % n for i in cs} | {n})
+    else:
+        cs = sorted(set(cs) | {0, n - 1})
+    out: List[Point] = [pts[0]]
+    for a, b in zip(cs, cs[1:]):
+        piece = pts[a:b + 1]
+        if len(piece) < 2:
+            continue
+        seg = _catmull_rom(piece, False, step) if len(piece) >= 3 else [piece[0]] + _subdivide(piece[0], piece[1], step)
+        out += seg[1:]
+    return out[:-1] if closed else out
+
+
+def label_components(arr: np.ndarray):
+    """8-connected labelling of a boolean array, without SciPy.
+
+    Returns (labels, count) where labels is an int32 array, 0 = background.
+    """
+    h, w = arr.shape
+    parent: List[int] = [0]
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    runs_by_row = []
+    prev: List[Tuple[int, int, int]] = []
+    for y in range(h):
+        row = arr[y]
+        if not row.any():
+            runs_by_row.append([])
+            prev = []
+            continue
+        d = np.diff(np.concatenate(([0], row.view(np.int8) if row.dtype == bool else row.astype(np.int8), [0])))
+        starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        cur = []
+        j = 0
+        for s0, e0 in zip(starts.tolist(), ends.tolist()):
+            lab = len(parent)
+            parent.append(lab)
+            while j < len(prev) and prev[j][1] < s0:   # prev run ends before this one (8-conn: e >= s)
+                j += 1
+            k = j
+            while k < len(prev) and prev[k][0] <= e0:  # overlaps, including diagonal touch
+                ra, rb = find(lab), find(prev[k][2])
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+                k += 1
+            cur.append((s0, e0, lab))
+        runs_by_row.append(cur)
+        prev = cur
+    roots = {}
+    labels = np.zeros((h, w), dtype=np.int32)
+    for y, runs in enumerate(runs_by_row):
+        for s0, e0, lab in runs:
+            r = find(lab)
+            if r not in roots:
+                roots[r] = len(roots) + 1
+            labels[y, s0:e0] = roots[r]
+    return labels, len(roots)
+
+
+class InsideRouter:
+    """Finds travel paths that stay inside a shape, so travel stitches are
+    hidden under the fill instead of needing a trim and jump."""
+
+    def __init__(self, inside_grid: np.ndarray, origin: Point, cell: float, inside_fn):
+        self.g = inside_grid
+        self.origin = origin
+        self.cell = cell
+        self.inside = inside_fn
+
+    @classmethod
+    def from_mask(cls, mask: np.ndarray, origin: Point, res: float, inside_fn, cell: float = 0.5):
+        f = max(1, int(round(cell / res)))
+        h, w = mask.shape
+        H, W = -(-h // f), -(-w // f)
+        pad = np.zeros((H * f, W * f), dtype=np.float32)
+        pad[:h, :w] = mask
+        frac = pad.reshape(H, f, W, f).mean(axis=(1, 3))
+        return cls(frac >= 0.75, origin, f * res, inside_fn)
+
+    def _cell(self, p):
+        return int((p[1] - self.origin[1]) / self.cell), int((p[0] - self.origin[0]) / self.cell)
+
+    def _nearest_inside(self, rc, radius=3):
+        r, c = rc
+        H, W = self.g.shape
+        best = None
+        for dr in range(-radius, radius + 1):
+            for dc in range(-radius, radius + 1):
+                rr, cc = r + dr, c + dc
+                if 0 <= rr < H and 0 <= cc < W and self.g[rr, cc]:
+                    d = dr * dr + dc * dc
+                    if best is None or d < best[0]:
+                        best = (d, (rr, cc))
+        return best[1] if best else None
+
+    def _line_inside(self, a, b, step=0.25):
+        n = max(1, int(_dist(a, b) / step))
+        return all(self.inside((a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n)) for i in range(1, n))
+
+    def route(self, a: Point, b: Point):
+        """List of points from a to b staying inside, or None."""
+        s, t = self._nearest_inside(self._cell(a)), self._nearest_inside(self._cell(b))
+        if s is None or t is None:
+            return None
+        g = self.g
+        H, W = g.shape
+        dist = np.full((H, W), -1, dtype=np.int32)
+        dist[s] = 0
+        front = np.zeros((H, W), dtype=bool)
+        front[s] = True
+        k = 0
+        while dist[t] < 0:
+            k += 1
+            grow = front.copy()
+            grow[1:, :] |= front[:-1, :]
+            grow[:-1, :] |= front[1:, :]
+            grow[:, 1:] |= front[:, :-1]
+            grow[:, :-1] |= front[:, 1:]
+            grow[1:, 1:] |= front[:-1, :-1]
+            grow[:-1, :-1] |= front[1:, 1:]
+            grow[1:, :-1] |= front[:-1, 1:]
+            grow[:-1, 1:] |= front[1:, :-1]
+            new = grow & g & (dist < 0)
+            if not new.any():
+                return None
+            dist[new] = k
+            front = new
+        # walk back from t to s
+        cells = [t]
+        r, c = t
+        while dist[r, c] > 0:
+            d = dist[r, c]
+            nxt = None
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                rr, cc = r + dr, c + dc
+                if 0 <= rr < H and 0 <= cc < W and dist[rr, cc] == d - 1:
+                    nxt = (rr, cc)
+                    break
+            r, c = nxt
+            cells.append(nxt)
+        cells.reverse()
+        pts = [a] + [(self.origin[0] + (cc + 0.5) * self.cell, self.origin[1] + (rr + 0.5) * self.cell)
+                     for rr, cc in cells] + [b]
+        # string-pulling: skip ahead to the farthest point still reachable in a straight line
+        out = [pts[0]]
+        i = 0
+        while i < len(pts) - 1:
+            j = len(pts) - 1
+            while j > i + 1 and not self._line_inside(pts[i], pts[j]):
+                j -= 1
+            out.append(pts[j])
+            i = j
+        return out
+
+
 def point_in_polygons(p: Point, polys) -> bool:
     """Even-odd test against several polygons (nested ones are holes)."""
     x, y = p
@@ -78,10 +292,12 @@ def point_in_polygons(p: Point, polys) -> bool:
     return inside
 
 
-def connect_blocks(blocks: List[Block], inside, run_len: float = 2.5, step: float = 0.25) -> List[Block]:
-    """Join consecutive blocks with travel stitches when the straight path
-    between them stays inside the shape, so travel is hidden under the fill.
-    Blocks that cannot be joined that way stay separate (trim + jump later)."""
+def connect_blocks(blocks: List[Block], inside, run_len: float = 2.5, step: float = 0.25,
+                   router: "InsideRouter | None" = None, max_detour: float = 4.0) -> List[Block]:
+    """Join consecutive blocks with travel stitches that stay inside the shape,
+    so travel is hidden under the fill. A straight line is used when it stays
+    inside; otherwise the router finds a path around holes and corners.
+    Blocks that cannot be joined stay separate (trim + jump later)."""
     out: List[Block] = []
     for b in blocks:
         if not b:
@@ -90,9 +306,21 @@ def connect_blocks(blocks: List[Block], inside, run_len: float = 2.5, step: floa
             a, c = out[-1][-1], b[0]
             d = _dist(a, c)
             n = max(1, int(d / step))
+            path = None
             if d <= 0.6 or all(inside((a[0] + (c[0] - a[0]) * i / n, a[1] + (c[1] - a[1]) * i / n))
                                for i in range(1, n)):
-                out[-1] = out[-1] + _subdivide(a, c, run_len)[:-1] + list(b)
+                path = [a, c]
+            elif router is not None:
+                path = router.route(a, c)
+                if path is not None:
+                    L = sum(_dist(path[i], path[i + 1]) for i in range(len(path) - 1))
+                    if L > max_detour * d + 10.0:
+                        path = None
+            if path is not None:
+                travel: List[Point] = []
+                for i in range(len(path) - 1):
+                    travel += _subdivide(path[i], path[i + 1], run_len)
+                out[-1] = out[-1] + travel[:-1] + list(b)
                 continue
         out.append(list(b))
     return out
@@ -107,9 +335,26 @@ def polygon_area(pts: Sequence[Point]) -> float:
 # running stitch
 # --------------------------------------------------------------------------
 def running_stitch(points: Sequence[Point], stitch_len: float = 2.5, repeats: int = 1,
-                   closed: bool = False) -> List[Block]:
-    """Running stitch along a polyline. repeats=3 gives a bean (triple) stitch."""
-    pts = list(points) + ([points[0]] if closed and len(points) > 2 else [])
+                   closed: bool = False, smooth: bool = False, corners: Iterable[int] = ()) -> List[Block]:
+    """Running stitch along a polyline, or along a smooth curve through the
+    points when smooth=True. repeats=3 gives a bean (triple) stitch."""
+    if smooth and len(points) >= 3:
+        curve = smooth_path(points, closed, corners, step=0.25)
+        if closed:
+            curve = curve + [curve[0]]
+        # even stitch lengths along the curve, with needle drops on sharp corners
+        cs = sorted({i % len(points) for i in corners}) if corners else []
+        if cs:
+            keys = [min(range(len(curve)), key=lambda k: _dist(curve[k], points[i])) for i in cs]
+            keys = sorted(set([0, len(curve) - 1] + keys))
+            path = [curve[0]]
+            for a, b in zip(keys, keys[1:]):
+                path += _resample(curve[a:b + 1], stitch_len)[1:]
+        else:
+            path = _resample(curve, stitch_len)
+        pts = path
+    else:
+        pts = list(points) + ([points[0]] if closed and len(points) > 2 else [])
     if len(pts) < 2:
         return []
     path = [pts[0]]
@@ -238,7 +483,25 @@ def fill_polygons(polys: Sequence[Sequence[Point]], density: float = 0.4, stitch
     if underlay:
         out += _fill_at_angle(polys, max(density * 5, 2.0), stitch_len, angle + 90)
     out += _fill_at_angle(polys, density, stitch_len, angle)
-    return connect_blocks(out, lambda p: point_in_polygons(p, polys))
+    inside = lambda p: point_in_polygons(p, polys)
+    return connect_blocks(out, inside, router=_router_for_polygons(polys, inside))
+
+
+def _router_for_polygons(polys, inside, res: float = 0.1):
+    from PIL import ImageDraw
+    xs = [p[0] for poly in polys for p in poly]
+    ys = [p[1] for poly in polys for p in poly]
+    x0, y0 = min(xs) - 1, min(ys) - 1
+    w, h = int((max(xs) - x0 + 1) / res) + 1, int((max(ys) - y0 + 1) / res) + 1
+    if w * h > 9_000_000:  # very large shapes: coarser raster
+        res *= math.sqrt(w * h / 9_000_000)
+        w, h = int((max(xs) - x0 + 1) / res) + 1, int((max(ys) - y0 + 1) / res) + 1
+    acc = np.zeros((h, w), dtype=bool)
+    for poly in polys:  # even-odd: XOR each polygon in
+        one = Image.new("1", (w, h), 0)
+        ImageDraw.Draw(one).polygon([((x - x0) / res, (y - y0) / res) for x, y in poly], fill=1)
+        acc ^= np.asarray(one, dtype=bool)
+    return InsideRouter.from_mask(acc, (x0, y0), res, inside)
 
 
 def _fill_at_angle(polys, spacing, stitch_len, angle):
@@ -264,37 +527,103 @@ def _rows_from_mask(mask: np.ndarray, res: float, spacing: float):
     return rows
 
 
-def fill_mask(mask: Image.Image, origin: Point, res: float, density: float = 0.4,
-              stitch_len: float = 3.0, angle: float = 0.0, underlay: bool = True) -> List[Block]:
-    """Tatami fill of a bitmap mask. mask: PIL 'L' or '1' image, res = mm per pixel."""
-    out: List[Block] = []
-    passes = ([(max(density * 5, 2.0), angle + 90)] if underlay else []) + [(density, angle)]
-    w, h = mask.size
+def _fill_mask_pass(sub: Image.Image, origin: Point, res: float, spacing: float, stitch_len: float,
+                    ang: float) -> List[Block]:
+    """One fill pass of a mask at one angle, returned in design millimetres."""
+    w, h = sub.size
     cx, cy = w / 2.0, h / 2.0
-    for spacing, ang in passes:
-        # rotating the mask by +ang (PIL turns counter-clockwise on screen) aligns
-        # the requested stitch direction with the horizontal scanlines
-        rm = mask.convert("L").rotate(ang, resample=Image.NEAREST, expand=True)
-        arr = np.asarray(rm) > 127
-        rw, rh = rm.size
-        a = math.radians(ang)
-        c, s = math.cos(a), math.sin(a)
-        for block in _chain_rows(_rows_from_mask(arr, res, spacing), stitch_len):
-            pts = []
-            for x, y in block:
-                u, v = x / res - rw / 2.0, y / res - rh / 2.0  # rotated-image pixels from centre
-                ox, oy = u * c - v * s + cx, u * s + v * c + cy  # original pixels
-                pts.append((origin[0] + ox * res, origin[1] + oy * res))
-            out.append(pts)
-    # inside test with ~1 px tolerance, because stitch ends sit on the edge
+    # rotating the mask by +ang (PIL turns counter-clockwise on screen) aligns
+    # the requested stitch direction with the horizontal scanlines
+    rm = sub.rotate(ang, resample=Image.NEAREST, expand=True)
+    arr = np.asarray(rm) > 127
+    rw, rh = rm.size
+    a = math.radians(ang)
+    c, s = math.cos(a), math.sin(a)
+    out = []
+    for block in _chain_rows(_rows_from_mask(arr, res, spacing), stitch_len):
+        pts = []
+        for x, y in block:
+            u, v = x / res - rw / 2.0, y / res - rh / 2.0  # rotated-image pixels from centre
+            ox, oy = u * c - v * s + cx, u * s + v * c + cy  # original pixels
+            pts.append((origin[0] + ox * res, origin[1] + oy * res))
+        out.append(pts)
+    return out
+
+
+def fill_mask(mask: Image.Image, origin: Point, res: float, density: float = 0.4,
+              stitch_len: float = 3.0, angle: float = 0.0, underlay: bool = True,
+              start: "Point | None" = None, min_area: float = 0.5) -> List[Block]:
+    """Tatami fill of a bitmap mask. mask: PIL 'L' or '1' image, res = mm per pixel.
+
+    Each separate area is sewn completely (underlay, then top stitching) before
+    moving on, areas are visited nearest-first, and travel inside an area is
+    routed around holes. This keeps trims and jumps to a minimum.
+    """
     from PIL import ImageFilter
+    full = np.asarray(mask.convert("L")) > 127
+    labels, n = label_components(full)
+    if n == 0:
+        return []
+    # inside test with ~1 px tolerance, because stitch ends sit on the edge
     grown = np.asarray(mask.convert("L").filter(ImageFilter.MaxFilter(3))) > 127
+    H, W = full.shape
 
     def inside(p):
         px, py = int((p[0] - origin[0]) / res), int((p[1] - origin[1]) / res)
-        return 0 <= px < w and 0 <= py < h and bool(grown[py, px])
+        return 0 <= px < W and 0 <= py < H and bool(grown[py, px])
 
-    return connect_blocks(out, inside)
+    comps = []
+    min_px = min_area / (res * res)
+    for lab in range(1, n + 1):
+        ys, xs = np.nonzero(labels == lab)
+        if len(ys) < min_px:
+            continue
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        comps.append((lab, x0, y0, x1, y1,
+                      (origin[0] + xs.mean() * res, origin[1] + ys.mean() * res)))
+    cur = start if start is not None else (origin[0], origin[1])
+    out: List[Block] = []
+    remaining = comps[:]
+    while remaining:
+        # nearest area next (distance to its bounding box)
+        def gap(cmp):
+            _, x0, y0, x1, y1, _c = cmp
+            bx0, by0 = origin[0] + x0 * res, origin[1] + y0 * res
+            bx1, by1 = origin[0] + x1 * res, origin[1] + y1 * res
+            dx = max(bx0 - cur[0], 0, cur[0] - bx1)
+            dy = max(by0 - cur[1], 0, cur[1] - by1)
+            return math.hypot(dx, dy)
+        cmp = min(remaining, key=gap)
+        remaining.remove(cmp)
+        lab, x0, y0, x1, y1, _c = cmp
+        pad = 1
+        x0p, y0p = max(0, x0 - pad), max(0, y0 - pad)
+        x1p, y1p = min(W, x1 + pad), min(H, y1 + pad)
+        submask = labels[y0p:y1p, x0p:x1p] == lab
+        sub = Image.fromarray((submask * 255).astype(np.uint8), "L")
+        sorigin = (origin[0] + x0p * res, origin[1] + y0p * res)
+        blocks: List[Block] = []
+        if underlay:
+            blocks += _fill_mask_pass(sub, sorigin, res, max(density * 5, 2.0), stitch_len, angle + 90)
+        blocks += _fill_mask_pass(sub, sorigin, res, density, stitch_len, angle)
+        blocks = [b for b in blocks if b]
+        if not blocks:
+            continue
+        # start the area from the end nearest to where the needle is
+        if _dist(cur, blocks[0][0]) > _dist(cur, blocks[0][-1]) and len(blocks) == 1:
+            blocks[0] = blocks[0][::-1]
+        sgrown = grown[y0p:y1p, x0p:x1p] & (np.isin(labels[y0p:y1p, x0p:x1p], (0, lab)))
+        sh, sw = sgrown.shape
+
+        def sinside(p, sgrown=sgrown, sorigin=sorigin, sh=sh, sw=sw):
+            px, py = int((p[0] - sorigin[0]) / res), int((p[1] - sorigin[1]) / res)
+            return 0 <= px < sw and 0 <= py < sh and bool(sgrown[py, px])
+
+        router = InsideRouter.from_mask(submask, sorigin, res, sinside)
+        joined = connect_blocks(blocks, sinside, router=router)
+        out += joined
+        cur = out[-1][-1]
+    return out
 
 
 # --------------------------------------------------------------------------

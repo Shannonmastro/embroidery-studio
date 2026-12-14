@@ -9,8 +9,11 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 | Area | What you get |
 |---|---|
 | **Stitch types** | Running stitch (single or triple "bean"), satin column with underlay and pull compensation, tatami fill with angle, density, underlay and staggered stitch offsets |
-| **Drawing tools** | Polyline, satin path, freeform fill shape, rectangle, ellipse, star, heart, text (any installed Windows font) |
-| **Auto-digitize** | Import PNG/JPG/BMP/GIF/TIFF and reduce it to 1–12 thread colours. Background removal and speckle cleanup included. |
+| **Drawing tools** | Running stitch, satin path and fill shape as smooth curves or straight lines (Ctrl+click for sharp corners), rectangle, ellipse, star, heart, text |
+| **Fonts** | Every font installed on the computer, listed by name (e.g. "Arial Bold"), with search and a live preview |
+| **Auto-digitize** | Import PNG/JPG/BMP/GIF/TIFF and reduce it to 1–12 thread colours. It cleans up specks, routes travel inside shapes and sews areas nearest-first to keep jump stitches to a minimum. |
+| **Tracing image** | Put a picture behind the design to trace over, with a transparency slider, show/hide and lock. It's never stitched or exported. |
+| **Look** | Light and dark mode, plus a fabric colour setting to preview on dark garments |
 | **Editing** | Select, move, reshape points, resize, rotate, mirror, center, duplicate, sewing order, undo/redo, per-object properties |
 | **Machine output** | PES (Brother/Baby Lock), DST (Tajima), JEF (Janome), EXP (Melco), VP3 (Husqvarna Viking/Pfaff), PEC, XXX (Singer), U01, plus CSV and SVG |
 | **Machine safety** | Tie-in and tie-off lock stitches, trims for long jumps, travel stitches routed inside shapes, long stitches split to suit each format, design centred on the hoop |
@@ -35,15 +38,19 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 1. Choose a hoop size and a thread colour on the left.
 2. Pick a tool:
    - **Running stitch (R)**: click points, then double-click, right-click or press Enter to finish.
+     With **Smooth curves** ticked, the line curves through your points. Ctrl+click makes a sharp corner.
    - **Satin column (S)**: click along the centre line of a border or stroke.
    - **Fill shape (F)**, **Rectangle (B)**, **Ellipse (E)**, **Star**, **Heart**: fill an area.
    - **Text (T)**: click where the text should go, then pick a font and letter height.
    - **File → Import Image** auto-digitizes a logo.
+   - **Tracing image → Load** puts a picture behind the design to trace over. Untick **Lock in place** to drag it.
 3. Select an object to adjust its row spacing, stitch length, angle, width and underlay. ▲/▼ change the sewing order.
 4. Press **F5** to watch the stitch-out.
 5. Use **Export machine file** and choose your machine's format.
 
 Mouse wheel zooms, middle-drag pans, and arrow keys nudge (Shift for fine steps). Ctrl+Z/Ctrl+Y undo and redo.
+With the Select tool, Ctrl+click a point of a curve to switch it between smooth and a sharp corner.
+**View → Dark Mode** switches the theme (remembered between launches). **View → Fabric Colour** previews the design on coloured fabric.
 
 ## Digitizing tips
 
@@ -51,6 +58,7 @@ Mouse wheel zooms, middle-drag pans, and arrow keys nudge (Shift for fine steps)
 - **Satin width:** keep satin columns between 1.5 and 8 mm. Wider satins snag, so use a fill instead.
 - **Text:** letters under about 6 mm tall are hard to stitch as fills.
 - **Images:** auto-digitizing works best on flat-colour logos. Photos need manual simplification first.
+  If a logo still has many jumps, raise **Ignore details smaller than** in the import dialog.
 - **Before a real garment:** always test-stitch on scrap fabric with the same stabilizer.
 
 ## Project layout

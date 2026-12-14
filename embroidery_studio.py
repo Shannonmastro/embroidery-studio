@@ -8,13 +8,17 @@ more. Run:  python embroidery_studio.py
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 import sys
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
+from PIL import Image, ImageDraw
+
 import design as dz
+import stitch_engine as se
 
 APP_NAME = "Embroidery Studio"
 PROJECT_EXT = ".emb.json"
@@ -29,9 +33,9 @@ HOOPS = {
 }
 
 TOOLS = [
-    ("select", "Select / Move", "V"),
-    ("run", "Running stitch", "R"),
-    ("satin", "Satin column", "S"),
+    ("select", "Select", "V"),
+    ("run", "Running", "R"),
+    ("satin", "Satin", "S"),
     ("fill", "Fill shape", "F"),
     ("rect", "Rectangle", "B"),
     ("ellipse", "Ellipse", "E"),
@@ -41,16 +45,92 @@ TOOLS = [
 ]
 
 TOOL_HINTS = {
-    "select": "Click an object to select it, drag to move it, drag a square handle to reshape. Arrow keys nudge.",
-    "run": "Click to add points. Double-click, right-click or Enter to finish. Esc cancels.",
-    "satin": "Click along the centre line of the column. Double-click, right-click or Enter to finish.",
-    "fill": "Click the corners of the shape. Double-click, right-click or Enter to close it.",
+    "select": "Click to select, drag to move, drag a handle to reshape, Ctrl+click a handle to switch corner/curve. "
+              "Arrow keys nudge.",
+    "run": "Click to add points (Ctrl+click = sharp corner). Double-click, right-click or Enter to finish. Esc cancels.",
+    "satin": "Click along the centre of the column (Ctrl+click = sharp corner). Double-click or Enter to finish.",
+    "fill": "Click around the shape (Ctrl+click = sharp corner). Double-click, right-click or Enter to close it.",
     "rect": "Drag to draw a filled rectangle.",
     "ellipse": "Drag to draw a filled ellipse.",
     "star": "Drag from the centre outwards to draw a filled star.",
     "heart": "Drag from the centre outwards to draw a filled heart.",
     "text": "Click where the text should start.",
 }
+
+
+THEMES = {
+    "light": dict(bg="#f0f0f0", fg="#1a1a1a", muted="#666666", field="#ffffff", fieldfg="#111111",
+                  select="#cce4f7", selectfg="#000000", border="#c4c4c4", button="#e4e4e4",
+                  canvas="#d4d4d4", shadow="#acacac", hoopline="#6b6b6b", accent="#0067c0", handle="#ffffff"),
+    "dark": dict(bg="#202124", fg="#e8eaed", muted="#9aa0a6", field="#2b2d31", fieldfg="#e8eaed",
+                 select="#2f5d8a", selectfg="#ffffff", border="#3c4043", button="#35383d",
+                 canvas="#121314", shadow="#000000", hoopline="#5f6368", accent="#6cb4ff", handle="#2b2d31"),
+}
+
+
+def to_photo(img: Image.Image) -> tk.PhotoImage:
+    """Show a Pillow image in Tk without PIL.ImageTk (Tk reads PPM natively,
+    which keeps the packaged .exe free of Pillow's Tk bridge)."""
+    import io
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PPM")
+    return tk.PhotoImage(data=buf.getvalue(), format="PPM")
+
+
+def blend(c1: str, c2: str, t: float) -> str:
+    """Mix two #rrggbb colours: t=0 gives c1, t=1 gives c2."""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+def luminance(c: str) -> float:
+    r, g, b = (int(c[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def settings_path() -> str:
+    if sys.platform.startswith("win"):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "EmbroideryStudio", "settings.json")
+    return os.path.join(os.path.expanduser("~"), ".config", "embroidery-studio", "settings.json")
+
+
+def load_settings() -> dict:
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(settings_path()), exist_ok=True)
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+    except Exception:
+        pass
+
+
+def set_titlebar_dark(win: tk.Misc, dark: bool) -> None:
+    """Dark window title bar on Windows 10 (20H1+) and Windows 11."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new id, then pre-20H1 id)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+        # nudge Windows to repaint the frame
+        w, h = win.winfo_width(), win.winfo_height()
+        win.geometry(f"{w + 1}x{h}")
+        win.geometry(f"{w}x{h}")
+    except Exception:
+        pass
 
 
 def enable_windows_dpi() -> None:
@@ -81,29 +161,109 @@ class App:
         self.draft: list = []            # points being drawn
         self.drag = None
         self.hover = None
+        self._ctrl = False
+        self.settings = load_settings()
+        self.dark = tk.BooleanVar(value=bool(self.settings.get("dark", False)))
+        self.draw_curves = tk.BooleanVar(value=bool(self.settings.get("curves", True)))
+        self.draft_corners: set = set()
+        self._bg_key = None
+        self._bg_photo = None
+        self.P = THEMES["light"]
 
-        self._style()
+        self.style = ttk.Style()
         self._menus()
         self._layout()
         self._bind_keys()
+        self.apply_theme(save=False)
         self.set_tool("select")
         self.refresh_all()
         self.root.after(50, self.zoom_fit)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
     # ------------------------------------------------------------------ setup
-    def _style(self):
-        st = ttk.Style()
-        if sys.platform.startswith("win") and "vista" in st.theme_names():
-            st.theme_use("vista")
-        elif "clam" in st.theme_names():
-            st.theme_use("clam")
-        st.configure("Tool.TRadiobutton", padding=(8, 5))
-        st.configure("Head.TLabel", font=("Segoe UI", 10, "bold"))
+    def apply_theme(self, save: bool = True):
+        """Switch between light and dark mode."""
+        dark = self.dark.get()
+        P = self.P = THEMES["dark" if dark else "light"]
+        st = self.style
+        native = not dark and sys.platform.startswith("win") and "vista" in st.theme_names()
+        st.theme_use("vista" if native else "clam")
+        if not native:
+            st.configure(".", background=P["bg"], foreground=P["fg"], fieldbackground=P["field"],
+                         bordercolor=P["border"], darkcolor=P["bg"], lightcolor=P["bg"], troughcolor=P["field"],
+                         selectbackground=P["select"], selectforeground=P["selectfg"], insertcolor=P["fg"],
+                         arrowcolor=P["fg"], focuscolor=P["accent"])
+            st.map(".", background=[("disabled", P["bg"])], foreground=[("disabled", P["muted"])])
+            st.configure("TButton", background=P["button"], foreground=P["fg"], bordercolor=P["border"],
+                         padding=(8, 3))
+            st.map("TButton", background=[("pressed", P["select"]), ("active", blend(P["button"], P["fg"], 0.12))],
+                   foreground=[("disabled", P["muted"])])
+            for w in ("TEntry", "TSpinbox", "TCombobox"):
+                st.configure(w, fieldbackground=P["field"], foreground=P["fieldfg"], background=P["button"],
+                             arrowcolor=P["fg"], insertcolor=P["fg"])
+            st.map("TCombobox", fieldbackground=[("readonly", P["field"])],
+                   foreground=[("readonly", P["fieldfg"])], selectbackground=[("readonly", P["field"])],
+                   selectforeground=[("readonly", P["fieldfg"])])
+            for w in ("TCheckbutton", "TRadiobutton"):
+                st.configure(w, background=P["bg"], foreground=P["fg"], indicatorbackground=P["field"],
+                             indicatorforeground=P["fg"], upperbordercolor=P["border"],
+                             lowerbordercolor=P["border"])
+                st.map(w, background=[("active", blend(P["bg"], P["fg"], 0.08))],
+                       indicatorbackground=[("selected", P["accent"]), ("pressed", P["select"])],
+                       indicatorforeground=[("selected", P["bg"])])
+            st.configure("TScrollbar", background=P["button"], troughcolor=P["bg"], arrowcolor=P["fg"],
+                         bordercolor=P["border"])
+            st.configure("TScale", background=P["button"], troughcolor=P["field"], bordercolor=P["border"])
+            st.configure("TSeparator", background=P["border"])
+            st.configure("TLabelframe", background=P["bg"], bordercolor=P["border"])
+            st.configure("TLabelframe.Label", background=P["bg"], foreground=P["fg"])
+        st.configure("Tool.TRadiobutton", padding=(6, 4))
+        st.configure("Head.TLabel", font=("Segoe UI", 10, "bold"), foreground=P["fg"])
+        st.configure("Muted.TLabel", foreground=P["muted"])
+        st.configure("Accent.TLabel", foreground=P["accent"])
+        # plain Tk widgets, now and for windows opened later
+        opts = {"*Text.background": P["field"], "*Text.foreground": P["fieldfg"],
+                "*Text.insertBackground": P["fg"], "*Listbox.background": P["field"],
+                "*Listbox.foreground": P["fieldfg"], "*Listbox.selectBackground": P["select"],
+                "*Listbox.selectForeground": P["selectfg"], "*Toplevel.background": P["bg"],
+                "*Menu.background": P["field"], "*Menu.foreground": P["fg"],
+                "*Menu.activeBackground": P["select"], "*Menu.activeForeground": P["selectfg"],
+                "*TCombobox*Listbox.background": P["field"], "*TCombobox*Listbox.foreground": P["fieldfg"],
+                "*TCombobox*Listbox.selectBackground": P["select"],
+                "*TCombobox*Listbox.selectForeground": P["selectfg"]}
+        for k, v in opts.items():
+            self.root.option_add(k, v)
+        self.root.configure(bg=P["bg"])
+        self.listbox.configure(bg=P["field"], fg=P["fieldfg"], selectbackground=P["select"],
+                               selectforeground=P["selectfg"], highlightthickness=1,
+                               highlightbackground=P["border"], highlightcolor=P["accent"], bd=0)
+        self.canvas.configure(bg=P["canvas"])
+        for m in self.menus:
+            try:
+                m.configure(bg=P["field"], fg=P["fg"], activebackground=P["select"],
+                            activeforeground=P["selectfg"], selectcolor=P["fg"])
+            except tk.TclError:
+                pass
+        for w in [self.root] + [t for t in self.root.winfo_children() if isinstance(t, tk.Toplevel)]:
+            set_titlebar_dark(w, dark)
+        if save:
+            self.settings["dark"] = dark
+            save_settings(self.settings)
+        self._bg_key = None
+        self.refresh_all()
+
+    def make_dialog(self, title: str) -> tk.Toplevel:
+        d = tk.Toplevel(self.root)
+        d.title(title)
+        d.transient(self.root)
+        d.configure(bg=self.P["bg"])
+        d.after(20, lambda: set_titlebar_dark(d, self.dark.get()))
+        return d
 
     def _menus(self):
         m = tk.Menu(self.root)
         f = tk.Menu(m, tearoff=0)
+        self.menus = [m, f]
         f.add_command(label="New", accelerator="Ctrl+N", command=self.new)
         f.add_command(label="Open Project...", accelerator="Ctrl+O", command=self.open_project)
         f.add_command(label="Save Project", accelerator="Ctrl+S", command=self.save)
@@ -111,6 +271,7 @@ class App:
         f.add_separator()
         f.add_command(label="Import Image (auto-digitize)...", accelerator="Ctrl+I", command=self.import_image)
         f.add_command(label="Import Embroidery File...", command=self.import_embroidery)
+        f.add_command(label="Load Tracing Image...", command=self.load_background)
         f.add_separator()
         f.add_command(label="Export Machine File...", accelerator="Ctrl+E", command=self.export)
         f.add_separator()
@@ -118,6 +279,7 @@ class App:
         m.add_cascade(label="File", menu=f)
 
         e = tk.Menu(m, tearoff=0)
+        self.menus.append(e)
         e.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo)
         e.add_command(label="Redo", accelerator="Ctrl+Y", command=self.redo)
         e.add_separator()
@@ -135,6 +297,7 @@ class App:
         m.add_cascade(label="Edit", menu=e)
 
         v = tk.Menu(m, tearoff=0)
+        self.menus.append(v)
         v.add_command(label="Zoom In", accelerator="+", command=lambda: self.zoom(1.25))
         v.add_command(label="Zoom Out", accelerator="-", command=lambda: self.zoom(0.8))
         v.add_command(label="Fit Hoop", accelerator="0", command=self.zoom_fit)
@@ -142,12 +305,15 @@ class App:
         v.add_checkbutton(label="Show Stitches (off = outlines)", variable=self.show_stitches,
                           command=self.redraw)
         v.add_checkbutton(label="Show Grid", variable=self.show_grid, command=self.redraw)
+        v.add_checkbutton(label="Dark Mode", variable=self.dark, command=self.apply_theme)
+        v.add_command(label="Fabric Colour...", command=self.choose_fabric)
         v.add_separator()
         v.add_command(label="Stitch-out Simulation...", accelerator="F5", command=self.simulate)
         v.add_command(label="Design Information...", command=self.info)
         m.add_cascade(label="View", menu=v)
 
         h = tk.Menu(m, tearoff=0)
+        self.menus.append(h)
         h.add_command(label="Quick Start", command=self.help)
         h.add_command(label="About", command=lambda: messagebox.showinfo(
             "About", f"{APP_NAME}\nCreate machine embroidery designs.\n\n"
@@ -159,12 +325,15 @@ class App:
         # left tool bar
         left = ttk.Frame(self.root, padding=6)
         left.pack(side="left", fill="y")
-        ttk.Label(left, text="Tools", style="Head.TLabel").pack(anchor="w", pady=(0, 4))
-        for key, label, short in TOOLS:
-            text = f"{label}" + (f"  ({short})" if short else "")
-            ttk.Radiobutton(left, text=text, value=key, variable=self.tool, style="Tool.TRadiobutton",
-                            command=lambda k=key: self.set_tool(k)).pack(fill="x")
-        ttk.Separator(left).pack(fill="x", pady=8)
+        ttk.Label(left, text="Tools", style="Head.TLabel").pack(anchor="w", pady=(0, 2))
+        tg = ttk.Frame(left)
+        tg.pack(fill="x")
+        for i, (key, label, short) in enumerate(TOOLS):
+            ttk.Radiobutton(tg, text=label, value=key, variable=self.tool, style="Tool.TRadiobutton",
+                            command=lambda k=key: self.set_tool(k)).grid(row=i // 2, column=i % 2, sticky="we")
+        ttk.Checkbutton(left, text="Smooth curves", variable=self.draw_curves,
+                        command=self.toggle_curves).pack(anchor="w", pady=(4, 0))
+        ttk.Separator(left).pack(fill="x", pady=6)
         ttk.Label(left, text="Thread colour", style="Head.TLabel").pack(anchor="w")
         pal = ttk.Frame(left)
         pal.pack(anchor="w", pady=4)
@@ -177,15 +346,24 @@ class App:
         self.color_swatch = tk.Label(row, bg=self.current_color, width=4, relief="sunken", bd=1)
         self.color_swatch.pack(side="left")
         ttk.Button(row, text="Custom...", command=self.custom_color).pack(side="left", padx=4)
-        ttk.Separator(left).pack(fill="x", pady=8)
-        ttk.Label(left, text="Hoop", style="Head.TLabel").pack(anchor="w")
+        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Label(left, text="Hoop & fabric", style="Head.TLabel").pack(anchor="w")
         self.hoop_var = tk.StringVar(value=list(HOOPS)[0])
         cb = ttk.Combobox(left, textvariable=self.hoop_var, values=list(HOOPS), state="readonly", width=24)
         cb.pack(anchor="w", pady=2)
         cb.bind("<<ComboboxSelected>>", self.change_hoop)
-        ttk.Separator(left).pack(fill="x", pady=8)
-        ttk.Button(left, text="▶  Simulate stitch-out", command=self.simulate).pack(fill="x", pady=2)
-        ttk.Button(left, text="⬇  Export machine file", command=self.export).pack(fill="x", pady=2)
+        fr = ttk.Frame(left)
+        fr.pack(anchor="w", fill="x", pady=2)
+        ttk.Label(fr, text="Fabric").pack(side="left")
+        self.fabric_swatch = tk.Label(fr, bg=self.design.fabric, width=4, relief="sunken", bd=1, cursor="hand2")
+        self.fabric_swatch.pack(side="left", padx=6)
+        self.fabric_swatch.bind("<Button-1>", lambda e: self.choose_fabric())
+        ttk.Button(fr, text="Reset", width=6, command=lambda: self.set_fabric(dz.DEFAULT_FABRIC)).pack(side="left")
+        ttk.Separator(left).pack(fill="x", pady=6)
+        self._build_background_panel(left)
+        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Button(left, text="\u25b6  Simulate stitch-out", command=self.simulate).pack(fill="x", pady=2)
+        ttk.Button(left, text="\u2b07  Export machine file", command=self.export).pack(fill="x", pady=2)
 
         # right panel: objects + properties
         right = ttk.Frame(self.root, padding=6, width=300)
@@ -236,6 +414,123 @@ class App:
         c.bind("<Button-5>", lambda e: self.zoom(1 / 1.15, e.x, e.y))
         c.bind("<Button-2>", self.pan_start)
         c.bind("<B2-Motion>", self.pan_move)
+
+    def _build_background_panel(self, parent):
+        ttk.Label(parent, text="Tracing image", style="Head.TLabel").pack(anchor="w")
+        r1 = ttk.Frame(parent)
+        r1.pack(fill="x", pady=2)
+        ttk.Button(r1, text="Load...", width=8, command=self.load_background).pack(side="left")
+        self.bg_remove_btn = ttk.Button(r1, text="Remove", width=8, command=self.remove_background)
+        self.bg_remove_btn.pack(side="left", padx=4)
+        r2 = ttk.Frame(parent)
+        r2.pack(fill="x")
+        self.bg_show = tk.BooleanVar(value=True)
+        self.bg_lock = tk.BooleanVar(value=True)
+        self.bg_show_cb = ttk.Checkbutton(r2, text="Show", variable=self.bg_show, command=self.bg_changed)
+        self.bg_show_cb.pack(side="left")
+        self.bg_lock_cb = ttk.Checkbutton(r2, text="Lock in place", variable=self.bg_lock, command=self.bg_changed)
+        self.bg_lock_cb.pack(side="left", padx=8)
+        r3 = ttk.Frame(parent)
+        r3.pack(fill="x", pady=2)
+        ttk.Label(r3, text="Transparency").pack(side="left")
+        self.bg_trans = tk.DoubleVar(value=50)
+        self.bg_trans_lbl = ttk.Label(r3, text="50%", width=5, anchor="e")
+        self.bg_trans_lbl.pack(side="right")
+        self.bg_scale = ttk.Scale(parent, from_=0, to=95, variable=self.bg_trans, orient="horizontal",
+                                  command=lambda v: self.bg_changed())
+        self.bg_scale.pack(fill="x")
+        r4 = ttk.Frame(parent)
+        r4.pack(fill="x", pady=2)
+        ttk.Label(r4, text="Width").pack(side="left")
+        self.bg_width = tk.StringVar(value="80")
+        self.bg_width_sp = ttk.Spinbox(r4, textvariable=self.bg_width, from_=5, to=500, increment=5, width=7,
+                                       command=self.bg_resize)
+        self.bg_width_sp.pack(side="left", padx=4)
+        self.bg_width_sp.bind("<Return>", lambda e: self.bg_resize())
+        self.bg_width_sp.bind("<FocusOut>", lambda e: self.bg_resize())
+        ttk.Label(r4, text="mm").pack(side="left")
+        self.bg_widgets = [self.bg_remove_btn, self.bg_show_cb, self.bg_lock_cb, self.bg_scale, self.bg_width_sp]
+
+    def update_bg_panel(self):
+        bg = self.design.background
+        for w in self.bg_widgets:
+            w.state(["!disabled"] if bg else ["disabled"])
+        if bg:
+            self.bg_show.set(bg.visible)
+            self.bg_lock.set(bg.locked)
+            self.bg_trans.set(bg.transparency)
+            self.bg_width.set(f"{bg.width:.0f}")
+        self.bg_trans_lbl.config(text=f"{self.bg_trans.get():.0f}%")
+
+    def load_background(self):
+        path = filedialog.askopenfilename(title="Load tracing image", filetypes=[
+            ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            bg = dz.Background.from_file(path, self.design.hoop_w, self.design.hoop_h)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, f"Could not open this image:\n{ex}")
+            return
+        bg.transparency = self.bg_trans.get() if self.design.background else 50.0
+        self.design.background = bg
+        self.dirty = True
+        self._bg_key = None
+        self.update_bg_panel()
+        self.redraw()
+        self.update_title()
+        self.hint.set("Tracing image loaded. Untick \u201cLock in place\u201d to drag it with the Select tool. "
+                      "It is never stitched or exported.")
+
+    def remove_background(self):
+        if self.design.background and messagebox.askyesno(APP_NAME, "Remove the tracing image?"):
+            self.design.background = None
+            self.dirty = True
+            self.update_bg_panel()
+            self.redraw()
+            self.update_title()
+
+    def bg_changed(self):
+        bg = self.design.background
+        self.bg_trans_lbl.config(text=f"{self.bg_trans.get():.0f}%")
+        if not bg:
+            return
+        bg.visible, bg.locked = self.bg_show.get(), self.bg_lock.get()
+        bg.transparency = float(self.bg_trans.get())
+        self.dirty = True
+        self.redraw()
+        self.update_title()
+
+    def bg_resize(self):
+        bg = self.design.background
+        try:
+            w = float(self.bg_width.get())
+        except ValueError:
+            return
+        if not bg or w < 1 or abs(w - bg.width) < 0.01:
+            return
+        cx, cy = bg.x + bg.width / 2, bg.y + bg.height / 2
+        bg.width = w
+        bg.x, bg.y = cx - bg.width / 2, cy - bg.height / 2
+        self.dirty = True
+        self.redraw()
+
+    def choose_fabric(self):
+        c = colorchooser.askcolor(color=self.design.fabric, title="Fabric colour")[1]
+        if c:
+            self.set_fabric(c)
+
+    def set_fabric(self, c):
+        self.design.fabric = c
+        self.fabric_swatch.config(bg=c)
+        self.dirty = True
+        self._bg_key = None
+        self.refresh_all()
+
+    def toggle_curves(self):
+        self.settings["curves"] = self.draw_curves.get()
+        save_settings(self.settings)
+        self.redraw_draft()
 
     def _bind_keys(self):
         r = self.root
@@ -373,9 +668,12 @@ class App:
         self.canvas.focus_set()
         x, y = self.to_mm(e.x, e.y)
         t = self.tool.get()
+        self._ctrl = bool(e.state & 0x4)
         if t == "select":
             self.select_at(e.x, e.y, x, y)
         elif t in ("run", "satin", "fill"):
+            if e.state & 0x4:  # Ctrl: sharp corner
+                self.draft_corners.add(len(self.draft))
             self.draft.append((x, y))
             self.redraw()
         elif t in ("rect", "ellipse", "star", "heart"):
@@ -398,6 +696,13 @@ class App:
             self.selected.move(x - lx, y - ly)
             self.drag = ("move", x, y, True)
             self.invalidate(self.selected)
+            self.redraw()
+        elif kind == "bg" and self.design.background:
+            _, lx, ly = self.drag
+            self.design.background.x += x - lx
+            self.design.background.y += y - ly
+            self.drag = ("bg", x, y)
+            self.dirty = True
             self.redraw()
         elif kind == "vertex" and self.selected:
             _, idx, moved = self.drag
@@ -459,10 +764,16 @@ class App:
     def select_at(self, sx, sy, x, y):
         # vertex handle of the current selection first
         o = self.selected
-        if o is not None and o.kind in ("run", "satin", "fill"):
+        if o is not None and o.kind in ("run", "satin", "fill") and len(o.points) <= 60:
             for i, p in enumerate(o.points):
                 px, py = self.to_screen(*p)
                 if abs(px - sx) <= 6 and abs(py - sy) <= 6:
+                    if self._ctrl and o.smooth:
+                        self.snapshot()
+                        o.corners = sorted(set(o.corners) ^ {i})
+                        self.invalidate(o)
+                        self.refresh_all()
+                        return
                     self.drag = ("vertex", i, False)
                     return
         hits = []
@@ -473,12 +784,15 @@ class App:
             x0, y0, x1, y1 = o.bbox()
             if x0 - tol <= x <= x1 + tol and y0 - tol <= y <= y1 + tol:
                 hits.append(((x1 - x0) * (y1 - y0), o))
+        bg = self.design.background
         if hits:
             hits.sort(key=lambda h: h[0])
             self.selected = hits[0][1]
             self.drag = ("move", x, y, False)
         else:
             self.selected = None
+            if bg and bg.visible and not bg.locked and bg.x <= x <= bg.x + bg.width and bg.y <= y <= bg.y + bg.height:
+                self.drag = ("bg", x, y)
         self.refresh_all()
 
     def nudge(self, dx, dy, e):
@@ -508,22 +822,28 @@ class App:
 
     def finish_draft(self):
         t = self.tool.get()
-        pts = []
-        for p in self.draft:  # drop duplicate clicks (double-click adds the last point twice)
+        pts, corners = [], []
+        for i, p in enumerate(self.draft):  # drop duplicate clicks (double-click adds the last point twice)
             if not pts or math.dist(pts[-1], p) > 0.3:
                 pts.append(p)
-        self.draft, self.hover = [], None
+            if i in self.draft_corners:
+                corners.append(len(pts) - 1)
+        self.draft, self.hover, self.draft_corners = [], None, set()
         need = 3 if t == "fill" else 2
         if t not in ("run", "satin", "fill") or len(pts) < need:
             self.redraw()
             return
         names = {"run": "Running stitch", "satin": "Satin column", "fill": "Fill shape"}
+        smooth = self.draw_curves.get() and len(pts) >= 3
+        if smooth:
+            names = {"run": "Curved running stitch", "satin": "Curved satin", "fill": "Curved fill shape"}
         o = dz.EmbObject(kind=t, color=self.current_color, points=pts, name=names[t],
-                         density=0.4, angle=45.0 if t == "fill" else 0.0)
+                         density=0.4, angle=45.0 if t == "fill" else 0.0,
+                         smooth=smooth, corners=sorted(set(corners)) if smooth else [])
         self.add_object(o)
 
     def cancel_draft(self):
-        self.draft, self.hover, self.drag = [], None, None
+        self.draft, self.hover, self.drag, self.draft_corners = [], None, None, set()
         if hasattr(self, "canvas"):
             self.redraw()
 
@@ -531,22 +851,27 @@ class App:
     def redraw(self):
         c = self.canvas
         c.delete("all")
+        P = self.P
+        fabric = self.design.fabric
+        contrast = "#000000" if luminance(fabric) > 0.5 else "#ffffff"
         hw, hh = self.design.hoop_w, self.design.hoop_h
         x0, y0 = self.to_screen(0, 0)
         x1, y1 = self.to_screen(hw, hh)
-        c.create_rectangle(x0 + 4, y0 + 4, x1 + 4, y1 + 4, fill="#b0b0b0", outline="")
-        c.create_rectangle(x0, y0, x1, y1, fill="#fbfaf6", outline="#666")
+        c.create_rectangle(x0 + 4, y0 + 4, x1 + 4, y1 + 4, fill=P["shadow"], outline="")
+        c.create_rectangle(x0, y0, x1, y1, fill=fabric, outline=P["hoopline"])
+        self.draw_background()
         if self.show_grid.get():
             step = 10 if self.scale > 2 else 50
+            grid, centre = blend(fabric, contrast, 0.07), blend(fabric, contrast, 0.16)
             for gx in range(step, int(hw), step):
                 sx, _ = self.to_screen(gx, 0)
-                c.create_line(sx, y0, sx, y1, fill="#ece9e0")
+                c.create_line(sx, y0, sx, y1, fill=grid)
             for gy in range(step, int(hh), step):
                 _, sy = self.to_screen(0, gy)
-                c.create_line(x0, sy, x1, sy, fill="#ece9e0")
+                c.create_line(x0, sy, x1, sy, fill=grid)
             cx, cy = self.to_screen(hw / 2, hh / 2)
-            c.create_line(cx, y0, cx, y1, fill="#e0d6c0", dash=(4, 4))
-            c.create_line(x0, cy, x1, cy, fill="#e0d6c0", dash=(4, 4))
+            c.create_line(cx, y0, cx, y1, fill=centre, dash=(4, 4))
+            c.create_line(x0, cy, x1, cy, fill=centre, dash=(4, 4))
 
         width = max(1, round(0.4 * self.scale))  # about the width of a 40 wt thread
         for o in self.design.objects:
@@ -563,18 +888,28 @@ class App:
 
         if self.selected is not None and self.selected in self.design.objects:
             o = self.selected
+            acc = P["accent"]
             bx0, by0, bx1, by1 = o.bbox()
             sx0, sy0 = self.to_screen(bx0, by0)
             sx1, sy1 = self.to_screen(bx1, by1)
-            c.create_rectangle(sx0 - 3, sy0 - 3, sx1 + 3, sy1 + 3, outline="#0078d7", dash=(4, 2))
+            c.create_rectangle(sx0 - 3, sy0 - 3, sx1 + 3, sy1 + 3, outline=acc, dash=(4, 2))
             if o.kind in ("run", "satin", "fill"):
-                pts = [v for p in o.points for v in self.to_screen(*p)]
-                if len(o.points) > 1:
-                    c.create_line(*(pts + (pts[:2] if o.kind == "fill" else [])), fill="#0078d7", dash=(2, 2))
-                if len(o.points) <= 40:
-                    for p in o.points:
+                path = o.path_points()
+                closed = o.kind == "fill" or (o.kind == "run" and o.closed)
+                pts = [v for p in path + (path[:1] if closed else []) for v in self.to_screen(*p)]
+                if len(pts) >= 4:
+                    c.create_line(*pts, fill=acc, dash=(2, 2))
+                if o.smooth and len(o.points) > 1:  # control polygon
+                    ctrl = [v for p in o.points for v in self.to_screen(*p)]
+                    c.create_line(*ctrl, fill=blend(acc, fabric, 0.55), dash=(1, 3))
+                if len(o.points) <= 60:
+                    corners = set(o.corners)
+                    for i, p in enumerate(o.points):
                         px, py = self.to_screen(*p)
-                        c.create_rectangle(px - 4, py - 4, px + 4, py + 4, fill="white", outline="#0078d7")
+                        if o.smooth and i not in corners:
+                            c.create_oval(px - 4, py - 4, px + 4, py + 4, fill=P["handle"], outline=acc)
+                        else:
+                            c.create_rectangle(px - 4, py - 4, px + 4, py + 4, fill=P["handle"], outline=acc)
 
         if self.drag and self.drag[0] == "shape":
             _, a, b, cc, d = self.drag
@@ -584,16 +919,51 @@ class App:
                 c.create_polygon(*pts, outline=self.current_color, fill="", dash=(4, 2), width=2)
         self.redraw_draft()
 
+    def draw_background(self):
+        """Tracing picture, blended with the fabric colour by its transparency."""
+        bg = self.design.background
+        if not bg or not bg.visible:
+            return
+        c = self.canvas
+        sx0, sy0 = self.to_screen(bg.x, bg.y)
+        sx1, sy1 = self.to_screen(bg.x + bg.width, bg.y + bg.height)
+        hx0, hy0 = self.to_screen(0, 0)
+        hx1, hy1 = self.to_screen(self.design.hoop_w, self.design.hoop_h)
+        cw, ch = c.winfo_width(), c.winfo_height()
+        vx0, vy0 = max(sx0, hx0, 0), max(sy0, hy0, 0)       # visible part: inside hoop and window
+        vx1, vy1 = min(sx1, hx1, cw), min(sy1, hy1, ch)
+        if vx1 - vx0 < 1 or vy1 - vy0 < 1:
+            return
+        vx0, vy0, vx1, vy1 = int(vx0), int(vy0), int(math.ceil(vx1)), int(math.ceil(vy1))
+        key = (id(bg.image), round(sx0, 2), round(sy0, 2), round(sx1, 2), round(sy1, 2), vx0, vy0, vx1, vy1,
+               round(bg.transparency, 1), self.design.fabric)
+        if key != self._bg_key:
+            img = bg.image
+            fx = img.width / (sx1 - sx0)
+            fy = img.height / (sy1 - sy0)
+            box = (min(max(0.0, (vx0 - sx0) * fx), img.width), min(max(0.0, (vy0 - sy0) * fy), img.height),
+                   min(max(0.0, (vx1 - sx0) * fx), img.width), min(max(0.0, (vy1 - sy0) * fy), img.height))
+            size = (vx1 - vx0, vy1 - vy0)
+            part = img.resize(size, Image.BILINEAR, box=box)
+            base = Image.new("RGBA", size, self.design.fabric)
+            shown = Image.blend(base, Image.alpha_composite(base, part), 1 - bg.transparency / 100.0)
+            self._bg_photo = to_photo(shown)
+            self._bg_key = key
+        c.create_image(vx0, vy0, image=self._bg_photo, anchor="nw")
+        if not bg.locked:
+            c.create_rectangle(sx0, sy0, sx1, sy1, outline=self.P["accent"], dash=(6, 3), width=2)
+
     def draw_outline(self, o):
         c = self.canvas
         if o.kind in ("run", "satin") and len(o.points) > 1:
-            pts = [v for p in o.points for v in self.to_screen(*p)]
+            path = o.path_points() + (o.path_points()[:1] if o.kind == "run" and o.closed else [])
+            pts = [v for p in path for v in self.to_screen(*p)]
             w = max(1, o.width * self.scale) if o.kind == "satin" else 2
             c.create_line(*pts, fill=o.color, width=w, capstyle="round", joinstyle="round")
         elif o.kind == "fill":
-            for poly in [o.points] + o.holes:
+            for k, poly in enumerate([o.path_points()] + o.holes):
                 pts = [v for p in poly for v in self.to_screen(*p)]
-                c.create_polygon(*pts, fill=o.color if poly is o.points else "#fbfaf6", outline="#333")
+                c.create_polygon(*pts, fill=o.color if k == 0 else self.design.fabric, outline=self.P["hoopline"])
         else:  # mask / raw: fall back to stitches
             for b in self.blocks_of(o):
                 if len(b) > 1:
@@ -604,30 +974,41 @@ class App:
         c.delete("draft")
         if not self.draft:
             return
+        t = self.tool.get()
         pts = list(self.draft) + ([self.hover] if self.hover else [])
-        if self.tool.get() == "fill" and len(pts) > 2:
+        if self.draw_curves.get() and len(pts) >= 3:
+            pts = se.smooth_path(pts, t == "fill", self.draft_corners)
+        if t == "fill" and len(pts) > 2:
             pts.append(pts[0])
         coords = [v for p in pts for v in self.to_screen(*p)]
         if len(coords) >= 4:
-            w = max(1, 3.0 * self.scale) if self.tool.get() == "satin" else 2
+            w = max(1, 3.0 * self.scale) if t == "satin" else 2
             c.create_line(*coords, fill=self.current_color, width=w, dash=(4, 2) if w <= 2 else None,
                           tags="draft", capstyle="round", joinstyle="round", stipple="gray50" if w > 2 else "")
-        for p in self.draft:
+        for i, p in enumerate(self.draft):
             px, py = self.to_screen(*p)
-            c.create_oval(px - 3, py - 3, px + 3, py + 3, fill="white", outline=self.current_color, tags="draft")
+            if i in self.draft_corners or not self.draw_curves.get():
+                c.create_rectangle(px - 3, py - 3, px + 3, py + 3, fill=self.P["handle"],
+                                   outline=self.current_color, tags="draft")
+            else:
+                c.create_oval(px - 3, py - 3, px + 3, py + 3, fill=self.P["handle"], outline=self.current_color,
+                              tags="draft")
 
     def refresh_list(self):
         lb = self.listbox
         lb.delete(0, "end")
         for i, o in enumerate(self.design.objects):
             lb.insert("end", f" {i + 1:>2}. ● {o.label()}")
-            lb.itemconfig(i, foreground=o.color if o.color.lower() not in ("#ffffff", "#fbfaf6") else "#888")
+            low = abs(luminance(o.color) - luminance(self.P["field"])) < 0.18
+            lb.itemconfig(i, foreground=self.P["muted"] if low else o.color)
         if self.selected in self.design.objects:
             i = self.design.objects.index(self.selected)
             lb.selection_set(i)
             lb.see(i)
 
     def refresh_all(self):
+        self.update_bg_panel()
+        self.fabric_swatch.config(bg=self.design.fabric)
         self.refresh_list()
         self.build_props()
         self.redraw()
@@ -668,7 +1049,7 @@ class App:
             w.destroy()
         o = self.selected
         if o is None or o not in self.design.objects:
-            ttk.Label(self.props, text="Select an object to edit its settings.", foreground="#666",
+            ttk.Label(self.props, text="Select an object to edit its settings.", style="Muted.TLabel",
                       wraplength=240).pack(anchor="w")
             return
         f = self.props
@@ -706,7 +1087,7 @@ class App:
             self._pvars[key] = (v, kind)
             row += 1
 
-        ttk.Label(f, text=dz.KIND_LABELS.get(o.kind, o.kind), foreground="#0078d7").grid(
+        ttk.Label(f, text=dz.KIND_LABELS.get(o.kind, o.kind), style="Accent.TLabel").grid(
             row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
         row += 1
         add("Name", "name", "str")
@@ -715,6 +1096,8 @@ class App:
         sw.grid(row=row, column=1, sticky="w")
         sw.bind("<Button-1>", lambda e: self.custom_color())
         row += 1
+        if o.kind in ("run", "satin", "fill") and len(o.points) >= 3:
+            add("Smooth curve", "smooth", "bool")
         if o.kind == "run":
             add("Stitch length", "stitch_len", lo=1, hi=7, step=0.1, unit="mm")
             add("Passes", "repeats", "choice", values=["1", "3"])
@@ -733,7 +1116,7 @@ class App:
         x0, y0, x1, y1 = o.bbox()
         n = sum(len(b) for b in self.blocks_of(o))
         ttk.Label(f, text=f"Size {x1 - x0:.1f} × {y1 - y0:.1f} mm\n{n:,} stitches",
-                  foreground="#666").grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+                  style="Muted.TLabel").grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
         row += 1
         btns = ttk.Frame(f)
         btns.grid(row=row, column=0, columnspan=3, sticky="w", pady=6)
@@ -849,29 +1232,82 @@ class App:
 
     # ------------------------------------------------------------------ dialogs
     def text_dialog(self, x, y):
-        d = tk.Toplevel(self.root)
-        d.title("Add Text")
-        d.transient(self.root)
+        self.root.config(cursor="watch")
+        self.root.update()
+        fonts = dz.system_fonts()            # scanned once, then cached
+        self.root.config(cursor="")
+        names = list(fonts)
+        d = self.make_dialog("Add Text")
         d.grab_set()
         d.resizable(False, False)
+        P = self.P
         frm = ttk.Frame(d, padding=12)
         frm.pack(fill="both")
+        frm.columnconfigure(1, weight=1)
         ttk.Label(frm, text="Text (Enter for a new line):").grid(row=0, column=0, columnspan=2, sticky="w")
-        txt = tk.Text(frm, width=34, height=3, font=("Segoe UI", 11))
-        txt.grid(row=1, column=0, columnspan=2, pady=4)
+        txt = tk.Text(frm, width=44, height=3, font=("Segoe UI", 11), relief="flat", bd=4)
+        txt.grid(row=1, column=0, columnspan=2, sticky="we", pady=4)
         txt.focus_set()
-        fonts = dz.system_fonts()
-        names = list(fonts)
-        pref = next((n for n in ("arialbd", "Arial Bold", "arial", "DejaVuSans-Bold", "DejaVuSans") if n in fonts),
-                    names[0] if names else "")
-        ttk.Label(frm, text="Font").grid(row=2, column=0, sticky="w")
-        fv = tk.StringVar(value=pref)
-        ttk.Combobox(frm, textvariable=fv, values=names, width=28).grid(row=2, column=1, sticky="we", pady=2)
-        ttk.Label(frm, text="Letter height (mm)").grid(row=3, column=0, sticky="w")
-        hv = tk.StringVar(value="12")
-        ttk.Spinbox(frm, textvariable=hv, from_=5, to=150, increment=1, width=8).grid(row=3, column=1, sticky="w")
-        ttk.Label(frm, text="Tip: letters under about 6 mm tall are hard to stitch as fills.",
-                  foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(frm, text=f"Font ({len(names)} installed)").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        search = tk.StringVar()
+        se_entry = ttk.Entry(frm, textvariable=search)
+        se_entry.grid(row=2, column=1, sticky="we", pady=(6, 0))
+        ttk.Label(frm, text="Type to search", style="Muted.TLabel").grid(row=3, column=1, sticky="w")
+        lf = ttk.Frame(frm)
+        lf.grid(row=4, column=0, columnspan=2, sticky="we", pady=4)
+        lb = tk.Listbox(lf, height=9, exportselection=False, activestyle="none", bd=0, highlightthickness=1,
+                        highlightbackground=P["border"])
+        sb = ttk.Scrollbar(lf, orient="vertical", command=lb.yview)
+        lb.config(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        preview = ttk.Label(frm, anchor="w")
+        preview.grid(row=5, column=0, columnspan=2, sticky="we", pady=4)
+        ttk.Label(frm, text="Letter height (mm)").grid(row=6, column=0, sticky="w")
+        hv = tk.StringVar(value=str(self.settings.get("text_height", 12)))
+        ttk.Spinbox(frm, textvariable=hv, from_=5, to=150, increment=1, width=8).grid(row=6, column=1, sticky="w")
+        ttk.Label(frm, text="Tip: letters under about 6 mm tall, and very thin or script fonts,\n"
+                            "are hard to stitch as fills.",
+                  style="Muted.TLabel").grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        shown: list = []
+        last = self.settings.get("font")
+        prefs = [last, "Arial Bold", "Arial", "Segoe UI Bold", "DejaVu Sans Bold", "DejaVu Sans"]
+        current = {"name": next((n for n in prefs if n in fonts), names[0] if names else None)}
+
+        def fill_list(*_):
+            q = search.get().strip().lower()
+            shown[:] = [n for n in names if all(w in n.lower() for w in q.split())]
+            lb.delete(0, "end")
+            for n in shown:
+                lb.insert("end", n)
+            if current["name"] in shown:
+                i = shown.index(current["name"])
+                lb.selection_set(i)
+                lb.see(i)
+            elif shown:
+                lb.selection_set(0)
+                current["name"] = shown[0]
+            draw_preview()
+
+        def draw_preview(*_):
+            name = current["name"]
+            sample = txt.get("1.0", "end").strip().split("\n")[0][:40] or "AaBbCc 123"
+            font = dz.load_font(fonts.get(name), 40)
+            W, H = 420, 64
+            im = Image.new("RGB", (W, H), P["field"])
+            ImageDraw.Draw(im).text((8, H // 2), sample, font=font, fill=P["fieldfg"], anchor="lm")
+            preview._img = to_photo(im)
+            preview.config(image=preview._img)
+
+        def on_pick(_=None):
+            sel = lb.curselection()
+            if sel:
+                current["name"] = shown[sel[0]]
+                draw_preview()
+
+        search.trace_add("write", fill_list)
+        lb.bind("<<ListboxSelect>>", on_pick)
+        txt.bind("<KeyRelease>", draw_preview)
 
         def ok():
             text = txt.get("1.0", "end").rstrip("\n")
@@ -882,9 +1318,14 @@ class App:
                 h = float(hv.get())
             except ValueError:
                 h = 12
+            name = current["name"]
+            self.settings.update(font=name, text_height=h)
+            save_settings(self.settings)
             self.root.config(cursor="watch")
             self.root.update()
-            o = dz.text_object(text, fonts.get(fv.get()), h, origin=(x, y), color=self.current_color)
+            o = dz.text_object(text, fonts.get(name), h, origin=(x, y), color=self.current_color)
+            if name:
+                o.name = f'Text "{text.splitlines()[0][:16]}" ({name})'
             self.root.config(cursor="")
             d.destroy()
             self.add_object(o)
@@ -892,43 +1333,50 @@ class App:
             self.set_tool("select")
 
         b = ttk.Frame(frm)
-        b.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        b.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(b, text="Add", command=ok).pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left")
+        fill_list()
 
     def import_image(self):
         path = filedialog.askopenfilename(title="Import image", filetypes=[
             ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp"), ("All files", "*.*")])
         if not path:
             return
-        d = tk.Toplevel(self.root)
-        d.title("Auto-digitize Image")
-        d.transient(self.root)
+        d = self.make_dialog("Auto-digitize Image")
         d.grab_set()
         frm = ttk.Frame(d, padding=12)
         frm.pack()
-        ttk.Label(frm, text=os.path.basename(path), style="Head.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(frm, text=os.path.basename(path), style="Head.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         wv = tk.StringVar(value=str(round(self.design.hoop_w * 0.8)))
         cv = tk.StringVar(value="4")
+        av = tk.StringVar(value="3")
         bg = tk.BooleanVar(value=True)
-        ttk.Label(frm, text="Design width (mm)").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(frm, text="Design width").grid(row=1, column=0, sticky="w", pady=2)
         ttk.Spinbox(frm, textvariable=wv, from_=10, to=400, increment=5, width=8).grid(row=1, column=1, sticky="w")
-        ttk.Label(frm, text="Thread colours").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(frm, text="mm").grid(row=1, column=2, sticky="w")
+        ttk.Label(frm, text="Thread colours (up to)").grid(row=2, column=0, sticky="w", pady=2)
         ttk.Spinbox(frm, textvariable=cv, from_=1, to=12, increment=1, width=8).grid(row=2, column=1, sticky="w")
-        ttk.Checkbutton(frm, text="Remove background", variable=bg).grid(row=3, column=0, columnspan=2, sticky="w")
-        ttk.Label(frm, text="Works best with logos and clip-art that have\nflat colours and a plain background.",
-                  foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(frm, text="Ignore details smaller than").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Spinbox(frm, textvariable=av, from_=0, to=50, increment=1, width=8).grid(row=3, column=1, sticky="w")
+        ttk.Label(frm, text="mm\u00b2").grid(row=3, column=2, sticky="w")
+        ttk.Checkbutton(frm, text="Remove background", variable=bg).grid(row=4, column=0, columnspan=3, sticky="w")
+        ttk.Label(frm, text="Each separate area costs a trim and jump, so tiny specks are merged\n"
+                            "into the colour around them. Raise the setting to remove more.\n"
+                            "Works best with logos and clip-art that have flat colours.",
+                  style="Muted.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         def ok():
             try:
-                w, n = float(wv.get()), int(cv.get())
+                w, n, area = float(wv.get()), int(cv.get()), float(av.get())
             except ValueError:
                 return
             d.destroy()
             self.root.config(cursor="watch")
             self.root.update()
             try:
-                objs = dz.digitize_image(path, w, n, bg.get(), origin=(self.design.hoop_w * 0.1, self.design.hoop_h * 0.1))
+                objs = dz.digitize_image(path, w, n, bg.get(), min_area_mm2=max(0.0, area),
+                                         origin=(self.design.hoop_w * 0.1, self.design.hoop_h * 0.1))
             except Exception as ex:
                 self.root.config(cursor="")
                 messagebox.showerror(APP_NAME, f"Could not digitize this image:\n{ex}")
@@ -938,9 +1386,13 @@ class App:
             self.selected = objs[0]
             self.refresh_all()
             self.root.config(cursor="")
+            runs = dz.Design(objects=objs, lock=False).color_runs()
+            jumps = sum(1 for _, cmds in runs for k in cmds if k[0] == "jump") - len(runs)
+            self.hint.set(f"Digitized into {len(runs)} colour{'s' if len(runs) != 1 else ''} "
+                          f"with {max(0, jumps)} jump{'s' if jumps != 1 else ''} between separate areas.")
 
         b = ttk.Frame(frm)
-        b.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        b.grid(row=6, column=0, columnspan=3, sticky="e", pady=(10, 0))
         ttk.Button(b, text="Digitize", command=ok).pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=d.destroy).pack(side="left")
 
@@ -988,7 +1440,8 @@ class App:
         if not runs:
             messagebox.showinfo(APP_NAME, "Nothing to simulate yet.")
             return
-        Simulator(self.root, self.design, runs)
+        sim = Simulator(self.root, self.design, runs)
+        sim.after(20, lambda: set_titlebar_dark(sim, self.dark.get()))
 
     # ------------------------------------------------------------------ files
     def confirm_discard(self) -> bool:
@@ -1005,6 +1458,7 @@ class App:
         if not self.confirm_discard():
             return
         self.design = dz.Design(hoop_w=self.design.hoop_w, hoop_h=self.design.hoop_h)
+        self._bg_key = None
         self.path, self.dirty, self.selected = None, False, None
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -1024,6 +1478,7 @@ class App:
             messagebox.showerror(APP_NAME, f"Could not open project:\n{ex}")
             return
         self.path, self.dirty, self.selected = path, False, None
+        self._bg_key = None
         self.undo_stack.clear()
         self.redo_stack.clear()
         for name, (w, h) in HOOPS.items():
@@ -1113,7 +1568,7 @@ class Simulator(tk.Toplevel):
         ttk.Scale(top, from_=1, to=400, variable=self.speed, orient="horizontal", length=180).pack(side="left")
         self.info = tk.StringVar()
         ttk.Label(top, textvariable=self.info).pack(side="right")
-        self.canvas = tk.Canvas(self, bg="#fbfaf6", highlightthickness=0)
+        self.canvas = tk.Canvas(self, bg=design.fabric, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         pts = [(s[2], s[3]) for s in self.seq]
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
