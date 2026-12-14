@@ -23,19 +23,7 @@ import stitch_engine as se
 APP_NAME = "Embroidery Studio"
 PROJECT_EXT = ".emb.json"
 
-# Thickness choices for running-stitch lines: label -> (passes, satin line width in mm)
-THICKNESS = {
-    "Thin (1 pass)": (1, 0.0),
-    "Medium (3 passes)": (3, 0.0),
-    "Bold (5 passes)": (5, 0.0),
-    "Satin line": (1, 2.0),
-}
-
-
-def thickness_label(o) -> str:
-    if o.line_width > 0:
-        return "Satin line"
-    return {1: "Thin (1 pass)", 3: "Medium (3 passes)", 5: "Bold (5 passes)"}.get(o.repeats, "Thin (1 pass)")
+STITCH_LENGTH_PRESETS = (("Short", 1.5), ("Normal", 2.5), ("Long", 4.0))
 
 
 HOOPS = {
@@ -62,9 +50,11 @@ TOOLS = [
 TOOL_HINTS = {
     "select": "Click to select, drag to move, drag a handle to reshape, Ctrl+click a handle to switch corner/curve. "
               "Arrow keys nudge.",
-    "run": "Click to add points (Ctrl+click = sharp corner). Double-click, right-click or Enter to finish. Esc cancels.",
-    "satin": "Click along the centre of the column (Ctrl+click = sharp corner). Double-click or Enter to finish.",
-    "fill": "Click around the shape (Ctrl+click = sharp corner). Double-click, right-click or Enter to close it.",
+    "run": "Click to add points (Ctrl+click = sharp corner). Click the last point to finish, or the first point "
+           "to close a loop. Esc cancels.",
+    "satin": "Click along the centre of the column (Ctrl+click = sharp corner). Click the last point to finish, "
+             "or the first point to close it.",
+    "fill": "Click around the shape (Ctrl+click = sharp corner). Click the first or last point to close it.",
     "rect": "Drag to draw a filled rectangle.",
     "ellipse": "Drag to draw a filled ellipse.",
     "star": "Drag from the centre outwards to draw a filled star.",
@@ -254,6 +244,7 @@ class App:
                                selectforeground=P["selectfg"], highlightthickness=1,
                                highlightbackground=P["border"], highlightcolor=P["accent"], bd=0)
         self.canvas.configure(bg=P["canvas"])
+        self.props_canvas.configure(bg=P["bg"])
         for m in self.menus:
             try:
                 m.configure(bg=P["field"], fg=P["fg"], activebackground=P["select"],
@@ -394,7 +385,7 @@ class App:
         ttk.Label(right, text="Objects (sewing order)", style="Head.TLabel").pack(anchor="w")
         lf = ttk.Frame(right)
         lf.pack(fill="x", pady=4)
-        self.listbox = tk.Listbox(lf, activestyle="none", exportselection=False, height=9,
+        self.listbox = tk.Listbox(lf, activestyle="none", exportselection=False, height=7,
                                   font=("Segoe UI", 9))
         sb = ttk.Scrollbar(lf, orient="vertical", command=self.listbox.yview)
         self.listbox.config(yscrollcommand=sb.set)
@@ -409,8 +400,37 @@ class App:
         ttk.Button(br, text="Delete", width=7, command=self.delete).pack(side="left")
         ttk.Separator(right).pack(fill="x", pady=8)
         ttk.Label(right, text="Properties", style="Head.TLabel").pack(anchor="w")
-        self.props = ttk.Frame(right)
-        self.props.pack(fill="both", expand=True, pady=4)
+        # scrollable properties area: settings can be taller than small screens
+        holder = ttk.Frame(right)
+        holder.pack(fill="both", expand=True, pady=4)
+        pc = self.props_canvas = tk.Canvas(holder, highlightthickness=0, bd=0, width=270)
+        self.props_sb = ttk.Scrollbar(holder, orient="vertical", command=pc.yview)
+        pc.configure(yscrollcommand=self.props_sb.set)
+        pc.pack(side="left", fill="both", expand=True)
+        self.props = ttk.Frame(pc)
+        win = pc.create_window(0, 0, window=self.props, anchor="nw")
+
+        def fit(_=None):
+            pc.configure(scrollregion=(0, 0, self.props.winfo_reqwidth(), self.props.winfo_reqheight()))
+            if self.props.winfo_reqheight() > pc.winfo_height() + 2:
+                if not self.props_sb.winfo_ismapped():
+                    self.props_sb.pack(side="right", fill="y")
+            elif self.props_sb.winfo_ismapped():
+                self.props_sb.pack_forget()
+                pc.yview_moveto(0)
+        self.props.bind("<Configure>", fit)
+        pc.bind("<Configure>", lambda e: (pc.itemconfigure(win, width=e.width), fit()))
+
+        def wheel(e):
+            if self.props_sb.winfo_ismapped():
+                step = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+                pc.yview_scroll(step * 2, "units")
+        holder.bind("<Enter>", lambda e: (self.root.bind_all("<MouseWheel>", wheel),
+                                          self.root.bind_all("<Button-4>", wheel),
+                                          self.root.bind_all("<Button-5>", wheel)))
+        holder.bind("<Leave>", lambda e: (self.root.unbind_all("<MouseWheel>"),
+                                          self.root.unbind_all("<Button-4>"),
+                                          self.root.unbind_all("<Button-5>")))
 
         # status bar
         self.status = tk.StringVar()
@@ -571,19 +591,65 @@ class App:
         save_settings(self.settings)
         self.redraw()
 
-    def set_thickness(self, label: str):
+    def set_line_style(self, key: str):
         o = self.selected
-        if o is None or o.kind != "run" or label not in THICKNESS:
+        if o is None or o.kind != "run" or key not in dz.LINE_STYLES:
             return
-        passes, width = THICKNESS[label]
-        if width and o.line_width > 0:
-            width = o.line_width            # keep a width the user already chose
-        self.snapshot()
-        o.repeats, o.line_width = passes, width
-        self.settings["run_thickness"] = label
+        self.settings["line_style"] = key      # new lines use the last style picked
         save_settings(self.settings)
+        if o.style() == key:
+            return
+        self.snapshot()
+        auto = {"Running stitch", "Curved running stitch"} | {
+            n for k in dz.LINE_STYLES for n in (self._style_name(k, False), self._style_name(k, True))}
+        o.set_style(key)
+        if o.name in auto or not o.name:
+            o.name = self._style_name(key, o.smooth)
         self.invalidate(o)
         self.refresh_all()
+
+    @staticmethod
+    def _style_name(key: str, curved: bool) -> str:
+        base = dz.LINE_STYLES[key][0].split(" (")[0]
+        base = base if key in ("satin", "estitch") or key == "run" else f"{base} line"
+        if key == "run":
+            base = "Running stitch"
+        elif key == "estitch":
+            base = "E-stitch line"
+        if base[1:2] != "-":                      # keep "E-stitch" / "V-stitch" capitalised
+            base = base[0].lower() + base[1:]
+        return f"Curved {base}" if curved else base[0].upper() + base[1:]
+
+    def style_icon(self, parent, key: str, selected: bool) -> tk.Canvas:
+        """A small button showing the real stitches of a line style."""
+        P = self.P
+        W, H, k = 54, 30, 3.4                      # pixels, pixels per mm
+        cv = tk.Canvas(parent, width=W, height=H, bg=P["field"], highlightthickness=2, cursor="hand2",
+                       highlightbackground=P["accent"] if selected else P["border"],
+                       highlightcolor=P["accent"] if selected else P["border"])
+        o = dz.EmbObject(kind="run", points=[(1.2, 4.4), (14.6, 4.4)], stitch_len=2.0)
+        o.set_style(key)
+        if key == "satin":
+            o.line_width, o.density = 2.4, 0.6
+        elif key == "zigzag":
+            o.line_width, o.spacing = 3.4, 1.3
+        elif key in ("estitch", "cross", "vstitch"):
+            o.line_width, o.spacing = (3.0 if key == "estitch" else 3.4), 2.6
+        ink = P["fieldfg"]
+        lw = {"triple": 2, "bold": 3}.get(key, 1)
+        for b in o.blocks():
+            if key == "estitch":                  # its prongs all go to one side: centre the icon
+                b = [(x, y - 1.5) for x, y in b]
+            pts = [v for x, y in b for v in (x * k, y * k)]
+            if len(pts) >= 4:
+                cv.create_line(*pts, fill=ink, width=lw)
+            if key in ("run", "triple", "bold"):
+                for x, y in b[:: (1 if key == "run" else {"triple": 3, "bold": 5}[key])]:
+                    cv.create_oval(x * k - lw, y * k - lw, x * k + lw, y * k + lw, fill=ink, outline="")
+        cv.bind("<Button-1>", lambda e: self.set_line_style(key))
+        cv.bind("<Enter>", lambda e: self.hint.set(f"Line style: {dz.LINE_STYLES[key][0]}"))
+        cv.bind("<Leave>", lambda e: self.hint.set(TOOL_HINTS.get(self.tool.get(), "")))
+        return cv
 
     def _bind_keys(self):
         r = self.root
@@ -725,6 +791,10 @@ class App:
         if t == "select":
             self.select_at(e.x, e.y, x, y)
         elif t in ("run", "satin", "fill"):
+            target = self._snap_target(e.x, e.y)
+            if target:
+                self.finish_draft(close=(target == "first"))
+                return
             if e.state & 0x4:  # Ctrl: sharp corner
                 self.draft_corners.add(len(self.draft))
             self.draft.append((x, y))
@@ -779,12 +849,38 @@ class App:
         elif d[0] in ("move", "vertex"):
             self.refresh_all()
 
+    def _snap_target(self, sx, sy):
+        """'first' or 'last' when the mouse is on a point that finishes the drawing."""
+        t = self.tool.get()
+        if not self.draft or t not in ("run", "satin", "fill"):
+            return None
+        need = 3 if t == "fill" else 2
+        if len(self.draft) < need:
+            return None
+        near = lambda p: math.dist(self.to_screen(*p), (sx, sy)) <= 8
+        if near(self.draft[0]) and len(self.draft) >= (3 if t != "run" else 2):
+            return "first"
+        if near(self.draft[-1]):
+            return "last"
+        return None
+
     def on_motion(self, e):
         x, y = self.to_mm(e.x, e.y)
         self.status_pos = f"{x:6.1f}, {y:6.1f} mm"
         self.update_status()
         if self.draft:
-            self.hover = (x, y)
+            target = self._snap_target(e.x, e.y)
+            if target != getattr(self, "snap", None):
+                self.snap = target
+                self.canvas.config(cursor="hand2" if target else "crosshair")
+                t = self.tool.get()
+                if target == "last":
+                    self.hint.set("Click to finish here.")
+                elif target == "first":
+                    self.hint.set("Click to close the shape." if t == "fill" else "Click to close it into a loop.")
+                else:
+                    self.hint.set(TOOL_HINTS.get(t, ""))
+            self.hover = {"first": self.draft[0], "last": self.draft[-1]}.get(target, (x, y))
             self.redraw_draft()
 
     def on_wheel(self, e):
@@ -873,7 +969,9 @@ class App:
             name = "Heart"
         return dz.EmbObject(kind="fill", color=self.current_color, points=pts, name=name, angle=45.0)
 
-    def finish_draft(self):
+    def finish_draft(self, close: bool = False):
+        """Turn the points being drawn into an object. close=True joins the
+        end back to the first point (a loop)."""
         t = self.tool.get()
         pts, corners = [], []
         for i, p in enumerate(self.draft):  # drop duplicate clicks (double-click adds the last point twice)
@@ -881,12 +979,18 @@ class App:
                 pts.append(p)
             if i in self.draft_corners:
                 corners.append(len(pts) - 1)
-        self.draft, self.hover, self.draft_corners = [], None, set()
+        self.draft, self.hover, self.draft_corners, self.snap = [], None, set(), None
+        self.canvas.config(cursor="crosshair")
+        self.hint.set(TOOL_HINTS.get(t, ""))
         need = 3 if t == "fill" else 2
         if t not in ("run", "satin", "fill") or len(pts) < need:
             self.redraw()
             return
         names = {"run": "Running stitch", "satin": "Satin column", "fill": "Fill shape"}
+        if close and t == "satin" and len(pts) >= 3:
+            pts.append(pts[0])           # a satin ring: end where it started
+            corners.append(len(pts) - 1)
+            corners.append(0)
         smooth = self.draw_curves.get() and len(pts) >= 3
         if smooth:
             names = {"run": "Curved running stitch", "satin": "Curved satin", "fill": "Curved fill shape"}
@@ -894,11 +998,18 @@ class App:
                          density=0.4, angle=45.0 if t == "fill" else 0.0,
                          smooth=smooth, corners=sorted(set(corners)) if smooth else [])
         if t == "run":
-            o.repeats, o.line_width = THICKNESS.get(self.settings.get("run_thickness"), (1, 0.0))
+            o.set_style(self.settings.get("line_style", "run") if self.settings.get("line_style") in dz.LINE_STYLES
+                        else "run")
+            o.closed = close
+            if o.style() != "run":
+                o.name = self._style_name(o.style(), o.smooth)
         self.add_object(o)
 
     def cancel_draft(self):
         self.draft, self.hover, self.drag, self.draft_corners = [], None, None, set()
+        self.snap = None
+        if hasattr(self, "canvas"):
+            self.canvas.config(cursor="arrow" if self.tool.get() == "select" else "crosshair")
         if hasattr(self, "canvas"):
             self.redraw()
 
@@ -1045,6 +1156,10 @@ class App:
             w = max(1, 3.0 * self.scale) if t == "satin" else 2
             c.create_line(*coords, fill=self.current_color, width=w, dash=(4, 2) if w <= 2 else None,
                           tags="draft", capstyle="round", joinstyle="round", stipple="gray50" if w > 2 else "")
+        snap = getattr(self, "snap", None)
+        if snap:
+            px, py = self.to_screen(*(self.draft[0] if snap == "first" else self.draft[-1]))
+            c.create_oval(px - 8, py - 8, px + 8, py + 8, outline=self.P["accent"], width=2, tags="draft")
         for i, p in enumerate(self.draft):
             px, py = self.to_screen(*p)
             if i in self.draft_corners or not self.draw_curves.get():
@@ -1108,6 +1223,9 @@ class App:
         for w in self.props.winfo_children():
             w.destroy()
         o = self.selected
+        if getattr(self, "_props_for", None) is not o:
+            self._props_for = o
+            self.props_canvas.yview_moveto(0)
         if o is None or o not in self.design.objects:
             ttk.Label(self.props, text="Select an object to edit its settings.", style="Muted.TLabel",
                       wraplength=240).pack(anchor="w")
@@ -1158,26 +1276,59 @@ class App:
         row += 1
         if o.kind in ("run", "satin", "fill") and len(o.points) >= 3:
             add("Smooth curve", "smooth", "bool")
-        if o.kind == "run":
-            ttk.Label(f, text="Thickness").grid(row=row, column=0, sticky="w", pady=2)
-            tv = tk.StringVar(value=thickness_label(o))
-            tcb = ttk.Combobox(f, textvariable=tv, values=list(THICKNESS), state="readonly", width=16)
-            tcb.grid(row=row, column=1, columnspan=2, sticky="we")
-            tcb.bind("<<ComboboxSelected>>", lambda e: self.set_thickness(tv.get()))
+        def add_stitch_length(lo=1.0, hi=7.0):
+            """Stitch length: number box, slider and Short / Normal / Long presets."""
+            nonlocal row
+            add("Stitch length", "stitch_len", lo=lo, hi=hi, step=0.1, unit="mm")
+            v = self._pvars["stitch_len"][0]
+            fr = ttk.Frame(f)
+            fr.grid(row=row, column=0, columnspan=3, sticky="we", pady=(0, 2))
             row += 1
-            if o.line_width > 0:
-                add("Line width", "line_width", lo=0.8, hi=6, step=0.1, unit="mm")
+            sc = ttk.Scale(fr, from_=lo, to=hi, value=o.stitch_len, orient="horizontal",
+                           command=lambda val: v.set(f"{float(val):.1f}"))
+            sc.pack(fill="x", pady=(0, 3))
+            sc.bind("<ButtonRelease-1>", lambda e: self.apply_props())
+            presets = ttk.Frame(fr)
+            presets.pack(fill="x")
+            for i, (name, mm) in enumerate(STITCH_LENGTH_PRESETS):
+                presets.columnconfigure(i, weight=1, uniform="p")
+                pb = ttk.Button(presets, text=name,
+                                command=lambda mm=mm: (v.set(f"{mm:g}"), sc.set(mm), self.apply_props()))
+                pb.grid(row=0, column=i, sticky="we", padx=1)
+                pb.bind("<Enter>", lambda e, n=name, mm=mm: self.hint.set(f"{n} stitches: {mm:g} mm"))
+                pb.bind("<Leave>", lambda e: self.hint.set(TOOL_HINTS.get(self.tool.get(), "")))
+
+        if o.kind == "run":
+            style = o.style()
+            ttk.Label(f, text="Line style").grid(row=row, column=0, sticky="w", pady=(4, 2))
+            ttk.Label(f, text=dz.LINE_STYLES[style][0], style="Accent.TLabel").grid(
+                row=row, column=1, columnspan=2, sticky="w", pady=(4, 2))
+            row += 1
+            gal = ttk.Frame(f)
+            gal.grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
+            row += 1
+            for i, key in enumerate(dz.LINE_STYLES):
+                self.style_icon(gal, key, key == style).grid(row=i // 4, column=i % 4, padx=2, pady=2)
+            if style == "satin":
+                add("Line width", "line_width", lo=0.8, hi=8, step=0.1, unit="mm")
                 add("Density", "density", lo=0.2, hi=1.5, step=0.05, unit="mm")
+                add("Split long stitches", "split", "bool")
+            elif style in ("zigzag", "estitch", "cross", "vstitch"):
+                add("Width", "line_width", lo=0.8, hi=10, step=0.5, unit="mm")
+                add("Spacing", "spacing", lo=0.5, hi=10, step=0.5, unit="mm")
+                if style in ("estitch", "vstitch"):
+                    add_stitch_length()
             else:
-                add("Stitch length", "stitch_len", lo=1, hi=7, step=0.1, unit="mm")
+                add_stitch_length()
             add("Closed loop", "closed", "bool")
         elif o.kind == "satin":
             add("Width", "width", lo=1, hi=12, step=0.5, unit="mm")
             add("Density", "density", lo=0.2, hi=1.5, step=0.05, unit="mm")
             add("Underlay", "underlay", "bool")
+            add("Split long stitches", "split", "bool")
         elif o.kind in ("fill", "maskfill"):
             add("Row spacing", "density", lo=0.2, hi=2, step=0.05, unit="mm")
-            add("Stitch length", "stitch_len", lo=1, hi=7, step=0.1, unit="mm")
+            add_stitch_length()
             add("Angle", "angle", lo=0, hi=179, step=5, unit="°")
             add("Underlay", "underlay", "bool")
         add("Visible", "visible", "bool")
@@ -1212,7 +1363,7 @@ class App:
                 continue
         # keep values in sensible machine ranges
         limits = {"stitch_len": (0.8, 12.0), "density": (0.15, 5.0), "width": (0.5, 15.0), "angle": (-360, 360),
-                  "line_width": (0.8, 8.0)}
+                  "line_width": (0.5, 12.0), "spacing": (0.4, 20.0)}
         for k, (lo, hi) in limits.items():
             if k in new:
                 new[k] = min(hi, max(lo, new[k]))

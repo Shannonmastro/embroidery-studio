@@ -55,6 +55,19 @@ def binary_mask(img: Image.Image) -> Image.Image:
     return img.convert("L").point(lambda v: 255 if v > 127 else 0)
 
 
+# Line stitch styles for running-stitch objects: key -> (name, default settings)
+LINE_STYLES = {
+    "run": ("Running", {}),
+    "triple": ("Triple (3 passes)", {}),
+    "bold": ("Bold (5 passes)", {}),
+    "satin": ("Satin line", {"line_width": 2.0}),
+    "zigzag": ("Zigzag", {"line_width": 3.0, "spacing": 1.5}),
+    "estitch": ("E-stitch (blanket)", {"line_width": 3.0, "spacing": 3.0}),
+    "cross": ("Cross", {"line_width": 3.0, "spacing": 3.0}),
+    "vstitch": ("V-stitch", {"line_width": 3.0, "spacing": 3.0}),
+}
+
+
 @dataclass
 class EmbObject:
     kind: str                      # run | satin | fill | maskfill | raw
@@ -68,7 +81,11 @@ class EmbObject:
     angle: float = 0.0             # fill angle, degrees
     underlay: bool = True
     repeats: int = 1               # passes per stitch: 1 = thin, 3 = medium bean, 5 = bold bean
-    line_width: float = 0.0        # > 0: a running-stitch line sewn as a satin line this wide (mm)
+    line_width: float = 0.0        # width of satin and decorative line styles (mm)
+    line_style: str = ""           # key of LINE_STYLES; "" = older file, derived from repeats/line_width
+    spacing: float = 3.0           # distance between zigzag / E / cross / V repeats (mm)
+    split: bool = True             # split satin stitches longer than split_len
+    split_len: float = 7.0
     closed: bool = False           # closed running-stitch outline
     smooth: bool = False           # smooth curve through the points (run, satin, fill)
     corners: List[int] = field(default_factory=list)  # point indices kept as sharp corners
@@ -83,6 +100,30 @@ class EmbObject:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
 
     # ---------------------------------------------------------------- stitches
+    def style(self) -> str:
+        """Line style key for running-stitch objects (older files had only repeats/line_width)."""
+        if self.line_style in LINE_STYLES:
+            return self.line_style
+        if self.line_width > 0:
+            return "satin"
+        return {3: "triple", 5: "bold"}.get(self.repeats, "run")
+
+    def set_style(self, key: str) -> None:
+        if key not in LINE_STYLES:
+            return
+        old = self.style()
+        self.line_style = key
+        self.repeats = {"triple": 3, "bold": 5}.get(key, 1)
+        defaults = LINE_STYLES[key][1]
+        # switching between styles keeps widths you chose, otherwise use the style's defaults
+        if "line_width" in defaults and (self.line_width <= 0 or old in ("run", "triple", "bold")):
+            self.line_width = defaults["line_width"]
+        if "spacing" in defaults and (old != key):
+            self.spacing = defaults["spacing"]
+
+    def _split(self) -> float:
+        return self.split_len if self.split else 0.0
+
     def path_points(self) -> List[Point]:
         """The outline as it is stitched: the points, or the smooth curve through them."""
         if self.smooth and self.kind in ("run", "satin", "fill") and len(self.points) >= 3:
@@ -91,16 +132,27 @@ class EmbObject:
         return list(self.points)
 
     def blocks(self) -> List[List[Point]]:
-        if self.kind == "run" and self.line_width > 0 and len(self.points) >= 2:
+        if self.kind == "run":
+            style = self.style()
+            if style in ("run", "triple", "bold") or len(self.points) < 2:
+                return se.running_stitch(self.points, self.stitch_len, {"triple": 3, "bold": 5}.get(style, 1),
+                                         self.closed, smooth=self.smooth, corners=self.corners)
             path = self.path_points()
             if self.closed and len(path) > 2:
                 path = path + [path[0]]
-            return se.satin_column(path, self.line_width, self.density, underlay=self.line_width >= 1.5)
-        if self.kind == "run":
-            return se.running_stitch(self.points, self.stitch_len, self.repeats, self.closed,
-                                     smooth=self.smooth, corners=self.corners)
+            w = self.line_width if self.line_width > 0 else LINE_STYLES[style][1].get("line_width", 3.0)
+            if style == "satin":
+                return se.satin_column(path, w, self.density, underlay=w >= 1.5, split_len=self._split())
+            if style == "zigzag":
+                return se.zigzag_line(path, w, self.spacing)
+            if style == "estitch":
+                return se.e_stitch(path, w, self.spacing, self.stitch_len)
+            if style == "cross":
+                return se.cross_line(path, w, self.spacing)
+            return se.v_line(path, w, self.spacing, self.stitch_len)
         if self.kind == "satin":
-            return se.satin_column(self.path_points(), self.width, self.density, self.underlay)
+            return se.satin_column(self.path_points(), self.width, self.density, self.underlay,
+                                   split_len=self._split())
         if self.kind == "fill":
             return se.fill_polygons([self.path_points()] + self.holes, self.density, self.stitch_len,
                                     self.angle, self.underlay)
@@ -141,6 +193,8 @@ class EmbObject:
             self.width *= factor
         if self.kind == "run" and self.line_width > 0:
             self.line_width *= factor
+        if self.kind == "run" and self.style() in ("zigzag", "estitch", "cross", "vstitch"):
+            self.spacing *= factor
         if self.kind == "maskfill":
             self.origin = f(self.origin)
             self.res *= factor
@@ -169,7 +223,8 @@ class EmbObject:
     # ---------------------------------------------------------------- (de)serialise
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in ("kind", "color", "name", "points", "holes", "stitch_len", "density",
-                                           "width", "angle", "underlay", "repeats", "line_width", "closed", "smooth", "corners", "origin", "res",
+                                           "width", "angle", "underlay", "repeats", "line_width", "line_style", "spacing", "split",
+                                           "split_len", "closed", "smooth", "corners", "origin", "res",
                                            "raw_blocks", "visible", "id", "start")}
         if self.mask is not None:
             buf = io.BytesIO()

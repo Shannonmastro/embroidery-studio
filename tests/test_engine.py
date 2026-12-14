@@ -273,3 +273,44 @@ def test_satin_line_thickness_and_save(tmp_path):
     assert dz.Design.load(str(f)).objects[0].line_width == 3.0
     o.scale(2)
     assert o.line_width == 6.0
+
+
+# ---------------------------------------------------------------- line styles
+@pytest.mark.parametrize("style", list(dz.LINE_STYLES))
+def test_every_line_style_stitches_and_exports(style, tmp_path):
+    o = dz.EmbObject(kind="run", points=[(0, 0), (20, 10), (40, 0)], smooth=True)
+    o.set_style(style)
+    blocks = o.blocks()
+    pts = [p for b in blocks for p in b]
+    assert len(pts) > 10
+    w = dz.LINE_STYLES[style][1].get("line_width", 0)
+    # stitches stay within the line's width of the path
+    path = o.path_points()
+    for p in pts:
+        assert min(math.dist(p, q) for q in path) <= max(w, 0.3) + 0.5
+    d = dz.Design(objects=[o])
+    d.export(str(tmp_path / "x.dst"))
+
+
+def test_e_stitch_prongs_on_one_side_and_cross_has_both_diagonals():
+    e = se.e_stitch([(0, 0), (30, 0)], width=3, spacing=3)[0]
+    ys = {round(p[1], 6) for p in e}
+    assert ys == {0.0, 3.0} or ys == {0.0, -3.0}            # baseline + prong tips only
+    x = se.cross_line([(0, 0), (30, 0)], width=4, spacing=3)[0]
+    ups = sum(1 for a, b in zip(x, x[1:]) if b[1] > a[1])
+    downs = sum(1 for a, b in zip(x, x[1:]) if b[1] < a[1])
+    assert abs(ups - downs) <= 2 and ups > 10
+
+
+def test_split_satin_limits_stitch_length():
+    wide = se.satin_column([(0, 0), (30, 0)], width=12, underlay=False, split_len=7.0)[0]
+    assert max(math.dist(a, b) for a, b in zip(wide, wide[1:])) <= 7.0 + 1e-6
+    unsplit = se.satin_column([(0, 0), (30, 0)], width=12, underlay=False)[0]
+    assert max(math.dist(a, b) for a, b in zip(unsplit, unsplit[1:])) > 12
+
+
+def test_old_project_thickness_maps_to_styles():
+    assert dz.EmbObject.from_dict({"kind": "run", "repeats": 3}).style() == "triple"
+    assert dz.EmbObject.from_dict({"kind": "run", "repeats": 5}).style() == "bold"
+    assert dz.EmbObject.from_dict({"kind": "run", "line_width": 2.0}).style() == "satin"
+    assert dz.EmbObject.from_dict({"kind": "run"}).style() == "run"

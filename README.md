@@ -10,7 +10,9 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 |---|---|
 | **Stitch types** | Running stitch (single or triple "bean"), satin column with underlay and pull compensation, tatami fill with angle, density, underlay and staggered stitch offsets |
 | **Drawing tools** | Running stitch, satin path and fill shape as smooth curves or straight lines (Ctrl+click for sharp corners), rectangle, ellipse, star, heart, text |
-| **Line thickness** | Running-stitch lines can be Thin (1 pass), Medium (3 passes), Bold (5 passes) or a Satin line with a width in mm. A **Stitch preview** slider in the status bar changes how thick stitches look on screen without changing the machine file. |
+| **Line styles** | Picture buttons for running-stitch lines: Running, Triple, Bold, Satin line, Zigzag, E-stitch (blanket, for appliqué), Cross and V-stitch, each with its own width/spacing settings. Satins wider than 7 mm split long stitches so they don't snag. |
+| **Stitch length** | A number box, slider and Short / Normal / Long presets (1.5 / 2.5 / 4 mm) for lines and fills |
+| **Stitch preview** | A slider in the status bar changes how thick stitches look on screen without changing the machine file |
 | **Fonts** | Every font installed on the computer, listed by name (e.g. "Arial Bold"), with search and a live preview |
 | **Auto-digitize** | Import PNG/JPG/BMP/GIF/TIFF and reduce it to 1–12 thread colours. It cleans up specks, routes travel inside shapes and sews areas nearest-first to keep jump stitches to a minimum. |
 | **Tracing image** | Put a picture behind the design to trace over, with a transparency slider, show/hide and lock. It's never stitched or exported. |
@@ -40,6 +42,7 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 2. Pick a tool:
    - **Running stitch (R)**: click points, then double-click, right-click or press Enter to finish.
      With **Smooth curves** ticked, the line curves through your points. Ctrl+click makes a sharp corner.
+     You can also click the **last point** again to finish, or the **first point** to close a loop.
    - **Satin column (S)**: click along the centre line of a border or stroke.
    - **Fill shape (F)**, **Rectangle (B)**, **Ellipse (E)**, **Star**, **Heart**: fill an area.
    - **Text (T)**: click where the text should go, then pick a font and letter height.

@@ -374,8 +374,12 @@ def running_stitch(points: Sequence[Point], stitch_len: float = 2.5, repeats: in
 # satin column
 # --------------------------------------------------------------------------
 def satin_column(points: Sequence[Point], width: float = 3.0, density: float = 0.4,
-                 underlay: bool = True, pull_comp: float = 0.2) -> List[Block]:
-    """Zig-zag satin column centred on a polyline."""
+                 underlay: bool = True, pull_comp: float = 0.2, split_len: float = 0.0) -> List[Block]:
+    """Zig-zag satin column centred on a polyline.
+
+    split_len > 0 splits stitches longer than that (wide satins) into shorter
+    ones with staggered needle drops, so long loose threads cannot snag.
+    """
     if len(points) < 2:
         return []
     centre = _resample(points, density / 2.0)  # two needle drops per density step
@@ -388,13 +392,89 @@ def satin_column(points: Sequence[Point], width: float = 3.0, density: float = 0
             block += _subdivide(centre[i], centre[i + 1], 2.0)
         centre = centre[::-1]
     for i, p in enumerate(centre):
-        a = centre[max(0, i - 1)]
-        b = centre[min(len(centre) - 1, i + 1)]
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        L = math.hypot(dx, dy) or 1e-9
-        nx, ny = -dy / L, dx / L
+        nx, ny = _normal(centre, i)
         side = 1 if i % 2 == 0 else -1
-        block.append((p[0] + nx * half * side, p[1] + ny * half * side))
+        q = (p[0] + nx * half * side, p[1] + ny * half * side)
+        if split_len > 0 and block and _dist(block[-1], q) > split_len:
+            a = block[-1]
+            n = math.ceil(_dist(a, q) / split_len)
+            stagger = 0.5 if (i // 2) % 2 else 0.0   # neighbouring splits never line up
+            for k in range(1, n):
+                f = min(0.95, (k - 0.5 + stagger) / n) if stagger else k / n
+                block.append((a[0] + (q[0] - a[0]) * f, a[1] + (q[1] - a[1]) * f))
+        block.append(q)
+    return [block]
+
+
+def _normal(pts: Sequence[Point], i: int) -> Point:
+    """Unit normal (pointing left of travel) at point i of a polyline."""
+    a = pts[max(0, i - 1)]
+    b = pts[min(len(pts) - 1, i + 1)]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    L = math.hypot(dx, dy) or 1e-9
+    return -dy / L, dx / L
+
+
+def _offset(p: Point, n: Point, d: float) -> Point:
+    return (p[0] + n[0] * d, p[1] + n[1] * d)
+
+
+# --------------------------------------------------------------------------
+# decorative line stitches
+# --------------------------------------------------------------------------
+def zigzag_line(points: Sequence[Point], width: float = 3.0, spacing: float = 1.5) -> List[Block]:
+    """Open zig-zag: needle drops alternate sides every `spacing` mm along the line."""
+    if len(points) < 2:
+        return []
+    c = _resample(points, spacing)
+    h = width / 2.0
+    return [[_offset(p, _normal(c, i), h if i % 2 == 0 else -h) for i, p in enumerate(c)]]
+
+
+def e_stitch(points: Sequence[Point], width: float = 3.0, spacing: float = 3.0,
+             stitch_len: float = 2.5) -> List[Block]:
+    """Blanket (E) stitch: a running baseline with a prong out to one side every
+    `spacing` mm. The usual edge for appliqué."""
+    if len(points) < 2:
+        return []
+    c = _resample(points, spacing)
+    block: Block = [c[0]]
+    for i in range(len(c)):
+        if i > 0:
+            block += _subdivide(c[i - 1], c[i], stitch_len)
+        tip = _offset(c[i], _normal(c, i), width)
+        block += [tip, c[i]]
+    return [block]
+
+
+def cross_line(points: Sequence[Point], width: float = 3.0, spacing: float = 3.0) -> List[Block]:
+    """Chain of X shapes: a zig-zag out along the line and the mirrored zig-zag
+    back, so every cell gets both diagonals."""
+    if len(points) < 2:
+        return []
+    c = _resample(points, spacing)
+    h = width / 2.0
+    out = [_offset(p, _normal(c, i), h if i % 2 == 0 else -h) for i, p in enumerate(c)]
+    back = [_offset(p, _normal(c, i), -h if i % 2 == 0 else h) for i, p in enumerate(c)][::-1]
+    return [out + back]
+
+
+def v_line(points: Sequence[Point], width: float = 3.0, spacing: float = 3.0,
+           stitch_len: float = 2.5) -> List[Block]:
+    """Running baseline with a V (two prongs, one each side) every `spacing` mm."""
+    if len(points) < 2:
+        return []
+    c = _resample(points, spacing)
+    h = width / 2.0
+    block: Block = [c[0]]
+    for i in range(len(c)):
+        if i > 0:
+            block += _subdivide(c[i - 1], c[i], stitch_len)
+        if i == len(c) - 1:
+            break
+        nx, ny = _normal(c, i)
+        mid = ((c[i][0] + c[i + 1][0]) / 2, (c[i][1] + c[i + 1][1]) / 2)
+        block += [_offset(mid, (nx, ny), h), c[i], _offset(mid, (nx, ny), -h), c[i]]
     return [block]
 
 
