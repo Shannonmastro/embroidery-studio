@@ -361,9 +361,11 @@ def running_stitch(points: Sequence[Point], stitch_len: float = 2.5, repeats: in
     for i in range(len(pts) - 1):
         path += _subdivide(pts[i], pts[i + 1], stitch_len)
     if repeats >= 3:
+        # bean stitch: every stitch is sewn forward and back, so 3 or 5 layers of thread
+        r = repeats if repeats % 2 == 1 else repeats + 1
         bean = [path[0]]
         for i in range(1, len(path)):
-            bean += [path[i], path[i - 1], path[i]]
+            bean += [path[i], path[i - 1]] * ((r - 1) // 2) + [path[i]]
         path = bean
     return [path]
 

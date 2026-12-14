@@ -253,3 +253,23 @@ def test_background_and_fabric_saved_in_project(tmp_path):
     assert d2.background.transparency == 70 and d2.background.image.size == (400, 200)
     # the tracing image is never stitched
     assert d2.stats()["stitches"] == d.stats()["stitches"]
+
+
+# ---------------------------------------------------------------- line thickness
+def test_bold_bean_has_five_layers():
+    single = se.running_stitch([(0, 0), (10, 0)], 2.5)[0]
+    bold = se.running_stitch([(0, 0), (10, 0)], 2.5, repeats=5)[0]
+    assert len(bold) == 1 + 5 * (len(single) - 1)
+    assert bold[-1] == single[-1]
+
+
+def test_satin_line_thickness_and_save(tmp_path):
+    o = dz.EmbObject(kind="run", points=[(0, 0), (30, 0)], line_width=3.0)
+    ys = [p[1] for b in o.blocks() for p in b]
+    assert max(ys) - min(ys) == pytest.approx(3.0 + 0.2, abs=0.05)  # width plus pull compensation
+    d = dz.Design(objects=[o])
+    f = tmp_path / "t.emb.json"
+    d.save(str(f))
+    assert dz.Design.load(str(f)).objects[0].line_width == 3.0
+    o.scale(2)
+    assert o.line_width == 6.0

@@ -23,6 +23,21 @@ import stitch_engine as se
 APP_NAME = "Embroidery Studio"
 PROJECT_EXT = ".emb.json"
 
+# Thickness choices for running-stitch lines: label -> (passes, satin line width in mm)
+THICKNESS = {
+    "Thin (1 pass)": (1, 0.0),
+    "Medium (3 passes)": (3, 0.0),
+    "Bold (5 passes)": (5, 0.0),
+    "Satin line": (1, 2.0),
+}
+
+
+def thickness_label(o) -> str:
+    if o.line_width > 0:
+        return "Satin line"
+    return {1: "Thin (1 pass)", 3: "Medium (3 passes)", 5: "Bold (5 passes)"}.get(o.repeats, "Thin (1 pass)")
+
+
 HOOPS = {
     "4 x 4 in (100 x 100 mm)": (100, 100),
     "5 x 7 in (130 x 180 mm)": (130, 180),
@@ -166,6 +181,7 @@ class App:
         self.dark = tk.BooleanVar(value=bool(self.settings.get("dark", False)))
         self.draw_curves = tk.BooleanVar(value=bool(self.settings.get("curves", True)))
         self.draft_corners: set = set()
+        self.preview_w = tk.DoubleVar(value=float(self.settings.get("preview_width", 100)))
         self._bg_key = None
         self._bg_photo = None
         self.P = THEMES["light"]
@@ -217,7 +233,7 @@ class App:
             st.configure("TSeparator", background=P["border"])
             st.configure("TLabelframe", background=P["bg"], bordercolor=P["border"])
             st.configure("TLabelframe.Label", background=P["bg"], foreground=P["fg"])
-        st.configure("Tool.TRadiobutton", padding=(6, 4))
+        st.configure("Tool.TRadiobutton", padding=(6, 3))
         st.configure("Head.TLabel", font=("Segoe UI", 10, "bold"), foreground=P["fg"])
         st.configure("Muted.TLabel", foreground=P["muted"])
         st.configure("Accent.TLabel", foreground=P["accent"])
@@ -305,6 +321,12 @@ class App:
         v.add_checkbutton(label="Show Stitches (off = outlines)", variable=self.show_stitches,
                           command=self.redraw)
         v.add_checkbutton(label="Show Grid", variable=self.show_grid, command=self.redraw)
+        pv = tk.Menu(v, tearoff=0)
+        self.menus.append(pv)
+        for label, val in (("Fine (50%)", 50), ("True thread width (100%)", 100), ("Bold (200%)", 200)):
+            pv.add_radiobutton(label=label, value=val, variable=self.preview_w,
+                               command=self.preview_width_changed)
+        v.add_cascade(label="Stitch Preview Thickness", menu=pv)
         v.add_checkbutton(label="Dark Mode", variable=self.dark, command=self.apply_theme)
         v.add_command(label="Fabric Colour...", command=self.choose_fabric)
         v.add_separator()
@@ -323,7 +345,7 @@ class App:
 
     def _layout(self):
         # left tool bar
-        left = ttk.Frame(self.root, padding=6)
+        left = self.left_panel = ttk.Frame(self.root, padding=(6, 4))
         left.pack(side="left", fill="y")
         ttk.Label(left, text="Tools", style="Head.TLabel").pack(anchor="w", pady=(0, 2))
         tg = ttk.Frame(left)
@@ -333,7 +355,7 @@ class App:
                             command=lambda k=key: self.set_tool(k)).grid(row=i // 2, column=i % 2, sticky="we")
         ttk.Checkbutton(left, text="Smooth curves", variable=self.draw_curves,
                         command=self.toggle_curves).pack(anchor="w", pady=(4, 0))
-        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Separator(left).pack(fill="x", pady=4)
         ttk.Label(left, text="Thread colour", style="Head.TLabel").pack(anchor="w")
         pal = ttk.Frame(left)
         pal.pack(anchor="w", pady=4)
@@ -346,7 +368,7 @@ class App:
         self.color_swatch = tk.Label(row, bg=self.current_color, width=4, relief="sunken", bd=1)
         self.color_swatch.pack(side="left")
         ttk.Button(row, text="Custom...", command=self.custom_color).pack(side="left", padx=4)
-        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Separator(left).pack(fill="x", pady=4)
         ttk.Label(left, text="Hoop & fabric", style="Head.TLabel").pack(anchor="w")
         self.hoop_var = tk.StringVar(value=list(HOOPS)[0])
         cb = ttk.Combobox(left, textvariable=self.hoop_var, values=list(HOOPS), state="readonly", width=24)
@@ -359,9 +381,9 @@ class App:
         self.fabric_swatch.pack(side="left", padx=6)
         self.fabric_swatch.bind("<Button-1>", lambda e: self.choose_fabric())
         ttk.Button(fr, text="Reset", width=6, command=lambda: self.set_fabric(dz.DEFAULT_FABRIC)).pack(side="left")
-        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Separator(left).pack(fill="x", pady=4)
         self._build_background_panel(left)
-        ttk.Separator(left).pack(fill="x", pady=6)
+        ttk.Separator(left).pack(fill="x", pady=4)
         ttk.Button(left, text="\u25b6  Simulate stitch-out", command=self.simulate).pack(fill="x", pady=2)
         ttk.Button(left, text="\u2b07  Export machine file", command=self.export).pack(fill="x", pady=2)
 
@@ -394,9 +416,16 @@ class App:
         self.status = tk.StringVar()
         self.hint = tk.StringVar()
         bar = ttk.Frame(self.root, relief="sunken", padding=(6, 2))
-        bar.pack(side="bottom", fill="x")
+        bar.pack(side="bottom", fill="x", before=self.left_panel)  # full width, always visible
         ttk.Label(bar, textvariable=self.hint).pack(side="left")
+        self.preview_lbl = ttk.Label(bar, width=5, anchor="e")
+        self.preview_lbl.pack(side="right")
+        ttk.Scale(bar, from_=25, to=300, variable=self.preview_w, orient="horizontal", length=120,
+                  command=lambda v: self.preview_width_changed()).pack(side="right", padx=4)
+        ttk.Label(bar, text="Stitch preview").pack(side="right")
+        ttk.Separator(bar, orient="vertical").pack(side="right", fill="y", padx=8)
         ttk.Label(bar, textvariable=self.status).pack(side="right")
+        self.preview_lbl.config(text=f"{self.preview_w.get():.0f}%")
 
         # canvas
         self.canvas = tk.Canvas(self.root, bg="#d9d9d9", highlightthickness=0, cursor="crosshair")
@@ -531,6 +560,30 @@ class App:
         self.settings["curves"] = self.draw_curves.get()
         save_settings(self.settings)
         self.redraw_draft()
+
+    def preview_width_changed(self):
+        v = round(self.preview_w.get() / 5) * 5
+        self.preview_lbl.config(text=f"{v:.0f}%")
+        if getattr(self, "_last_preview", None) == v:
+            return
+        self._last_preview = v
+        self.settings["preview_width"] = v
+        save_settings(self.settings)
+        self.redraw()
+
+    def set_thickness(self, label: str):
+        o = self.selected
+        if o is None or o.kind != "run" or label not in THICKNESS:
+            return
+        passes, width = THICKNESS[label]
+        if width and o.line_width > 0:
+            width = o.line_width            # keep a width the user already chose
+        self.snapshot()
+        o.repeats, o.line_width = passes, width
+        self.settings["run_thickness"] = label
+        save_settings(self.settings)
+        self.invalidate(o)
+        self.refresh_all()
 
     def _bind_keys(self):
         r = self.root
@@ -840,6 +893,8 @@ class App:
         o = dz.EmbObject(kind=t, color=self.current_color, points=pts, name=names[t],
                          density=0.4, angle=45.0 if t == "fill" else 0.0,
                          smooth=smooth, corners=sorted(set(corners)) if smooth else [])
+        if t == "run":
+            o.repeats, o.line_width = THICKNESS.get(self.settings.get("run_thickness"), (1, 0.0))
         self.add_object(o)
 
     def cancel_draft(self):
@@ -873,16 +928,21 @@ class App:
             c.create_line(cx, y0, cx, y1, fill=centre, dash=(4, 4))
             c.create_line(x0, cy, x1, cy, fill=centre, dash=(4, 4))
 
-        width = max(1, round(0.4 * self.scale))  # about the width of a 40 wt thread
+        # 100 % = about the width of a 40 wt thread (0.4 mm) at the current zoom
+        width = max(1, round(0.4 * self.scale * self.preview_w.get() / 100.0))
         for o in self.design.objects:
             if not o.visible:
                 continue
             if self.show_stitches.get():
+                w = width
+                if o.kind == "run" and o.line_width <= 0 and o.repeats > 1:
+                    # 3 or 5 layers of thread spread into a visibly thicker line
+                    w = max(width + 1, round(width * (1 + 0.35 * (o.repeats - 1))))
                 for b in self.blocks_of(o):
                     if len(b) < 2:
                         continue
                     coords = [v for p in b for v in self.to_screen(*p)]
-                    c.create_line(*coords, fill=o.color, width=width)
+                    c.create_line(*coords, fill=o.color, width=w, capstyle="round", joinstyle="round")
             else:
                 self.draw_outline(o)
 
@@ -1099,8 +1159,17 @@ class App:
         if o.kind in ("run", "satin", "fill") and len(o.points) >= 3:
             add("Smooth curve", "smooth", "bool")
         if o.kind == "run":
-            add("Stitch length", "stitch_len", lo=1, hi=7, step=0.1, unit="mm")
-            add("Passes", "repeats", "choice", values=["1", "3"])
+            ttk.Label(f, text="Thickness").grid(row=row, column=0, sticky="w", pady=2)
+            tv = tk.StringVar(value=thickness_label(o))
+            tcb = ttk.Combobox(f, textvariable=tv, values=list(THICKNESS), state="readonly", width=16)
+            tcb.grid(row=row, column=1, columnspan=2, sticky="we")
+            tcb.bind("<<ComboboxSelected>>", lambda e: self.set_thickness(tv.get()))
+            row += 1
+            if o.line_width > 0:
+                add("Line width", "line_width", lo=0.8, hi=6, step=0.1, unit="mm")
+                add("Density", "density", lo=0.2, hi=1.5, step=0.05, unit="mm")
+            else:
+                add("Stitch length", "stitch_len", lo=1, hi=7, step=0.1, unit="mm")
             add("Closed loop", "closed", "bool")
         elif o.kind == "satin":
             add("Width", "width", lo=1, hi=12, step=0.5, unit="mm")
@@ -1142,7 +1211,8 @@ class App:
             except (ValueError, tk.TclError):
                 continue
         # keep values in sensible machine ranges
-        limits = {"stitch_len": (0.8, 12.0), "density": (0.15, 5.0), "width": (0.5, 15.0), "angle": (-360, 360)}
+        limits = {"stitch_len": (0.8, 12.0), "density": (0.15, 5.0), "width": (0.5, 15.0), "angle": (-360, 360),
+                  "line_width": (0.8, 8.0)}
         for k, (lo, hi) in limits.items():
             if k in new:
                 new[k] = min(hi, max(lo, new[k]))
@@ -1440,7 +1510,7 @@ class App:
         if not runs:
             messagebox.showinfo(APP_NAME, "Nothing to simulate yet.")
             return
-        sim = Simulator(self.root, self.design, runs)
+        sim = Simulator(self.root, self.design, runs, self.preview_w.get() / 100.0)
         sim.after(20, lambda: set_titlebar_dark(sim, self.dark.get()))
 
     # ------------------------------------------------------------------ files
@@ -1548,7 +1618,7 @@ class App:
 class Simulator(tk.Toplevel):
     """Animated stitch-out preview."""
 
-    def __init__(self, master, design: dz.Design, runs):
+    def __init__(self, master, design: dz.Design, runs, width_factor: float = 1.0):
         super().__init__(master)
         self.title("Stitch-out Simulation")
         self.geometry("720x760")
@@ -1574,6 +1644,7 @@ class Simulator(tk.Toplevel):
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         self.bounds = (min(xs), min(ys), max(xs), max(ys))
         self.thread_w = 1
+        self.width_factor = width_factor
         self.canvas.bind("<Configure>", lambda e: self.restart())
         self.after(100, self.tick)
 
@@ -1593,7 +1664,7 @@ class Simulator(tk.Toplevel):
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         x0, y0, x1, y1 = self.bounds
         s = min((w - 40) / max(1, x1 - x0), (h - 40) / max(1, y1 - y0))
-        self.thread_w = max(1, round(0.4 * s))
+        self.thread_w = max(1, round(0.4 * s * self.width_factor))
         self.canvas.delete("all")
         self.i = 0
         if not self.playing:
@@ -1633,8 +1704,15 @@ class Simulator(tk.Toplevel):
 def main():
     enable_windows_dpi()
     root = tk.Tk()
-    root.geometry("1280x800")
-    root.minsize(900, 600)
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    w, h = min(1280, sw - 40), min(800, sh - 110)   # leave room for the taskbar and title bar
+    root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h - 60) // 2)}")
+    root.minsize(min(900, w), min(600, h))
+    if sys.platform.startswith("win"):
+        try:
+            root.state("zoomed")   # start maximized on Windows
+        except tk.TclError:
+            pass
     try:
         here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
         ico = os.path.join(here, "assets", "icon.ico")

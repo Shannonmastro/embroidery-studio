@@ -67,7 +67,8 @@ class EmbObject:
     width: float = 3.0             # satin width, mm
     angle: float = 0.0             # fill angle, degrees
     underlay: bool = True
-    repeats: int = 1               # 1 = single run, 3 = bean stitch
+    repeats: int = 1               # passes per stitch: 1 = thin, 3 = medium bean, 5 = bold bean
+    line_width: float = 0.0        # > 0: a running-stitch line sewn as a satin line this wide (mm)
     closed: bool = False           # closed running-stitch outline
     smooth: bool = False           # smooth curve through the points (run, satin, fill)
     corners: List[int] = field(default_factory=list)  # point indices kept as sharp corners
@@ -90,6 +91,11 @@ class EmbObject:
         return list(self.points)
 
     def blocks(self) -> List[List[Point]]:
+        if self.kind == "run" and self.line_width > 0 and len(self.points) >= 2:
+            path = self.path_points()
+            if self.closed and len(path) > 2:
+                path = path + [path[0]]
+            return se.satin_column(path, self.line_width, self.density, underlay=self.line_width >= 1.5)
         if self.kind == "run":
             return se.running_stitch(self.points, self.stitch_len, self.repeats, self.closed,
                                      smooth=self.smooth, corners=self.corners)
@@ -133,6 +139,8 @@ class EmbObject:
         self.raw_blocks = [[f(p) for p in b] for b in self.raw_blocks]
         if self.kind == "satin":
             self.width *= factor
+        if self.kind == "run" and self.line_width > 0:
+            self.line_width *= factor
         if self.kind == "maskfill":
             self.origin = f(self.origin)
             self.res *= factor
@@ -161,7 +169,7 @@ class EmbObject:
     # ---------------------------------------------------------------- (de)serialise
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in ("kind", "color", "name", "points", "holes", "stitch_len", "density",
-                                           "width", "angle", "underlay", "repeats", "closed", "smooth", "corners", "origin", "res",
+                                           "width", "angle", "underlay", "repeats", "line_width", "closed", "smooth", "corners", "origin", "res",
                                            "raw_blocks", "visible", "id", "start")}
         if self.mask is not None:
             buf = io.BytesIO()

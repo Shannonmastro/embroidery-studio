@@ -10,6 +10,7 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 |---|---|
 | **Stitch types** | Running stitch (single or triple "bean"), satin column with underlay and pull compensation, tatami fill with angle, density, underlay and staggered stitch offsets |
 | **Drawing tools** | Running stitch, satin path and fill shape as smooth curves or straight lines (Ctrl+click for sharp corners), rectangle, ellipse, star, heart, text |
+| **Line thickness** | Running-stitch lines can be Thin (1 pass), Medium (3 passes), Bold (5 passes) or a Satin line with a width in mm. A **Stitch preview** slider in the status bar changes how thick stitches look on screen without changing the machine file. |
 | **Fonts** | Every font installed on the computer, listed by name (e.g. "Arial Bold"), with search and a live preview |
 | **Auto-digitize** | Import PNG/JPG/BMP/GIF/TIFF and reduce it to 1–12 thread colours. It cleans up specks, routes travel inside shapes and sews areas nearest-first to keep jump stitches to a minimum. |
 | **Tracing image** | Put a picture behind the design to trace over, with a transparency slider, show/hide and lock. It's never stitched or exported. |
