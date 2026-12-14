@@ -299,7 +299,7 @@ def test_e_stitch_prongs_on_one_side_and_cross_has_both_diagonals():
     x = se.cross_line([(0, 0), (30, 0)], width=4, spacing=3)[0]
     ups = sum(1 for a, b in zip(x, x[1:]) if b[1] > a[1])
     downs = sum(1 for a, b in zip(x, x[1:]) if b[1] < a[1])
-    assert abs(ups - downs) <= 2 and ups > 10
+    assert abs(ups - downs) <= 2 and ups >= 9      # 30 mm at 3 mm spacing: ~10 diagonals each way
 
 
 def test_split_satin_limits_stitch_length():
