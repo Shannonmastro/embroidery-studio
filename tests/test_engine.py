@@ -343,3 +343,23 @@ def test_fit_to_shrinks_design_into_hoop():
     st = d.stats()
     assert f < 1 and st["width"] <= 99 and st["height"] <= 99 and st["width"] > 90
     assert d.fit_to(99, 99) == 1.0
+
+
+def test_pec_block_has_brother_start_offset(tmp_path):
+    import struct
+    d = dz.Design(objects=[dz.EmbObject(kind="run", color="#123456", points=[(20, 30), (80, 30), (80, 70), (20, 70)],
+                                        closed=True)])
+    for ext in ("pes", "pec"):
+        p = str(tmp_path / f"o.{ext}")
+        d.export(p)
+        raw = open(p, "rb").read()
+        blk = dz._pec_start(raw) + 512
+        assert struct.unpack_from(">HH", raw, blk + 16) == (0x9000 | 300, 0x9000 | 200)  # corner -> centre
+        info = dz.pec_extents(p)
+        assert info["pec_ok"] and abs(info["pec_left"] + 30) < 0.2 and abs(info["pec_top"] + 20) < 0.2
+        # graphics offset still points just past the stitch data
+        gfx = blk + int.from_bytes(raw[blk + 2:blk + 5], "little")
+        assert raw[gfx - 1] == 0xFF
+        objs = dz.import_embroidery(p)  # pyembroidery can still read it
+        x0, y0, x1, y1 = dz.Design(objects=objs).stats()["width"], 0, 0, 0
+        assert abs(x0 - 60) < 0.5

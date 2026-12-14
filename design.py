@@ -421,7 +421,7 @@ class Design:
         pat = self.to_pattern()
         # long stitches/jumps are split automatically to suit each machine format
         pe.write(pat, path, {"max_stitch": 121, "max_jump": 121, "full_jump": True})
-        if path.lower().endswith(".pes"):
+        if path.lower().endswith((".pes", ".pec")):
             fix_pes_header(path, self.hoop_w, self.hoop_h)
 
     def check_export(self, path: str) -> dict:
@@ -436,56 +436,33 @@ class Design:
                 "stitches": len(xs), "colors": pat.count_color_changes() + 1,
                 "left": min(xs) / 10.0, "right": max(xs) / 10.0, "top": min(ys) / 10.0, "bottom": max(ys) / 10.0}
         if path.lower().endswith((".pes", ".pec")):
-            info.update(pec_extents(path))
+            pec = pec_extents(path)
+            info.update(pec)
+            if pec.get("pec_ok"):  # pyembroidery reads the start offset as a jump: use the machine's view
+                info.update(width=pec["pec_width"], height=pec["pec_height"],
+                            left=pec["pec_left"], top=pec["pec_top"],
+                            right=pec["pec_left"] + pec["pec_width"], bottom=pec["pec_top"] + pec["pec_height"])
         return info
 
 
 PES_SMALL_HOOP = (100.0, 100.0)  # 4x4 in field: Brother SE/PE/Innov-is small machines
 
 
-def fix_pes_header(path: str, hoop_w: float, hoop_h: float) -> None:
-    """Make the PES v1 header describe the design honestly.
-
-    pyembroidery always marks a PES file as a 130 x 180 mm (5x7) design with
-    "scale to fit" switched on.  Brother 4x4 machines (SE600/SE700, PE535, ...)
-    can only sew 100 x 100 mm, so a design that fits that field is marked as a
-    100 x 100 design, never scaled, and positioned in the centre of that hoop.
-    """
+def _pec_start(data: bytes):
     import struct
-    data = bytearray(open(path, "rb").read())
-    if data[:8] != b"#PES0001":
-        return
-    pec = struct.unpack_from("<I", data, 8)[0]
-    w, h = struct.unpack_from("<HH", data, pec + 512 + 8)  # PEC block: design size in 0.1 mm
-    small = w <= PES_SMALL_HOOP[0] * 10 and h <= PES_SMALL_HOOP[1] * 10
-    struct.pack_into("<HH", data, 12, 0, 0 if small else 1)  # scale to fit off; hoop 0 = 100x100, 1 = 130x180
-    if data[22:31] == b"\x07\x00CEmbOne" and struct.unpack_from("<HH", data, 18) == (0xFFFF, 0):
-        hw, hh = (1000, 1000) if small else (1300, 1800)
-        seg = 31 + 16 + 16  # 8 bounds shorts, then the 2x2 matrix, then translation x/y
-        struct.pack_into("<ff", data, seg, 350 + hw / 2 - w / 2, 100 + h + hh / 2 - h / 2)
-    open(path, "wb").write(bytes(data))
-
-
-def pec_extents(path: str) -> dict:
-    """Decode the PEC stitch block (the part Brother machines actually sew) of a .pes/.pec file."""
-    import struct
-    data = open(path, "rb").read()
     if data[:4] == b"#PES":
-        pec = struct.unpack_from("<I", data, 8)[0]
-    elif data[:8] == b"#PEC0001":
-        pec = 8
-    else:
-        return {}
-    blk = pec + 512
-    hdr_w, hdr_h = struct.unpack_from("<HH", data, blk + 8)
-    i, x, y, n, end = blk + 16, 0, 0, 0, False
-    xs, ys = [], []
+        return struct.unpack_from("<I", data, 8)[0]
+    if data[:8] == b"#PEC0001":
+        return 8
+    return None
+
+
+def _pec_moves(data: bytes, i: int):
+    """Decode PEC stitch data from byte i. Yields (dx, dy, is_jump); stops at the end marker."""
     while i < len(data):
-        b = data[i]
-        if b == 0xFF:
-            end = True
-            break
-        if b == 0xFE and i + 1 < len(data) and data[i + 1] == 0xB0:
+        if data[i] == 0xFF:
+            return
+        if data[i] == 0xFE and i + 1 < len(data) and data[i + 1] == 0xB0:
             i += 3
             continue
         vals = []
@@ -498,16 +475,78 @@ def pec_extents(path: str) -> dict:
             else:
                 vals.append((b - 0x80 if b >= 0x40 else b, 0))
                 i += 1
-        x += vals[0][0]
-        y += vals[1][0]
-        if not (vals[0][1] or vals[1][1]):
-            n += 1
-            xs.append(x)
-            ys.append(y)
+        yield vals[0][0], vals[1][0], bool(vals[0][1] or vals[1][1])
+    raise ValueError("PEC stitch data has no end marker")
+
+
+def fix_pes_header(path: str, hoop_w: float, hoop_h: float) -> None:
+    """Make a pyembroidery .pes/.pec file match what Brother machines expect.
+
+    1. Brother's PEC stitch block header has 4 more bytes than pyembroidery writes:
+       the distance from the design's top-left corner to the starting point,
+       stored as a long jump (0x9000 | value, high byte first).  Without them the
+       machine takes the first stitch moves as that distance, so it draws the
+       design shrunk and out of place and sews only part of it.
+    2. pyembroidery marks every PES file as a 130 x 180 mm design with
+       "scale to fit" on.  Designs that fit 100 x 100 mm are marked as 4x4
+       designs (SE600/SE700, PE535 ...) and are never scaled.
+    """
+    import struct
+    data = bytearray(open(path, "rb").read())
+    pec = _pec_start(data)
+    if pec is None:
+        return
+    blk = pec + 512
+    if data[blk + 5:blk + 8] != b"\x31\xff\xf0":
+        raise ValueError("Unexpected PEC layout")
+    x = y = 0
+    left = top = 0
+    for dx, dy, _ in _pec_moves(data, blk + 16):
+        x += dx
+        y += dy
+        left, top = min(left, x), min(top, y)
+    offset = struct.pack(">HH", 0x9000 | (-left & 0x0FFF), 0x9000 | (-top & 0x0FFF))
+    data[blk + 16:blk + 16] = offset
+    length = int.from_bytes(data[blk + 2:blk + 5], "little") + 4  # graphics follow the stitch block
+    data[blk + 2:blk + 5] = length.to_bytes(3, "little")
+    if data[:8] == b"#PES0001":
+        w, h = struct.unpack_from("<HH", data, blk + 8)  # design size in 0.1 mm
+        small = w <= PES_SMALL_HOOP[0] * 10 and h <= PES_SMALL_HOOP[1] * 10
+        struct.pack_into("<HH", data, 12, 0, 0 if small else 1)  # scale to fit off; hoop 0 = 100x100
+    open(path, "wb").write(bytes(data))
+
+
+def pec_extents(path: str) -> dict:
+    """Decode the PEC stitch block (the part Brother machines actually sew) of a .pes/.pec file."""
+    import struct
+    data = open(path, "rb").read()
+    pec = _pec_start(data)
+    if pec is None:
+        return {}
+    blk = pec + 512
+    hdr_w, hdr_h = struct.unpack_from("<HH", data, blk + 8)
+    ox, oy = struct.unpack_from(">HH", data, blk + 16)
+    if not (ox & 0xF000 == 0x9000 and oy & 0xF000 == 0x9000):
+        return {"pec_ok": False, "pec_problem": "missing start offset"}
+    # the machine starts at the design's top-left corner and moves by the offset
+    x0, y0 = -(ox & 0x0FFF), -(oy & 0x0FFF)  # corner, relative to the starting point
+    x = y = 0
+    xs, ys = [], []
+    try:
+        for dx, dy, jump in _pec_moves(data, blk + 20):
+            x += dx
+            y += dy
+            if not jump:
+                xs.append(x)
+                ys.append(y)
+    except (ValueError, IndexError):
+        return {"pec_ok": False, "pec_problem": "stitch data is cut short"}
     if not xs:
-        return {"pec_ok": False}
-    return {"pec_ok": end, "pec_stitches": n, "pec_header_w": hdr_w / 10.0, "pec_header_h": hdr_h / 10.0,
-            "pec_width": (max(xs) - min(xs)) / 10.0, "pec_height": (max(ys) - min(ys)) / 10.0}
+        return {"pec_ok": False, "pec_problem": "no stitches"}
+    ok = min(xs) >= x0 - 1 and min(ys) >= y0 - 1  # nothing above or left of the corner
+    return {"pec_ok": ok, "pec_stitches": len(xs), "pec_header_w": hdr_w / 10.0, "pec_header_h": hdr_h / 10.0,
+            "pec_width": (max(xs) - min(xs)) / 10.0, "pec_height": (max(ys) - min(ys)) / 10.0,
+            "pec_left": min(xs) / 10.0, "pec_top": min(ys) / 10.0}
 
 
 # ---------------------------------------------------------------------------
