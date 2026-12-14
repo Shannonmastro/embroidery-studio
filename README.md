@@ -26,7 +26,7 @@ A Windows desktop app for creating machine embroidery designs. Draw stitches, sh
 3. Your app is at **`dist\EmbroideryStudio.exe`**. Copy it anywhere; the target PC doesn't need Python.
 4. *(Optional)* For a proper installer with Start-menu shortcuts, open `installer.iss` in [Inno Setup](https://jrsoftware.org/isinfo.php) and press **Compile**. This makes `dist\EmbroideryStudioSetup.exe`.
 
-**Option B: run from source.** Install Python as above, then double-click **`run.bat`**.
+**Option B: run from source.** Install Python as above, then double-click **`run.bat`**. The first run installs the libraries it needs; if anything fails, the window stays open with the error.
 
 **Option C: build in the cloud.** Push this folder to GitHub. Then run **Actions → Build Windows app** (or push a `v1.0` tag) and download `EmbroideryStudio.exe` and the installer from the run's artifacts.
 
