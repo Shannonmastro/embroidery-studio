@@ -363,3 +363,23 @@ def test_pec_block_has_brother_start_offset(tmp_path):
         objs = dz.import_embroidery(p)  # pyembroidery can still read it
         x0, y0, x1, y1 = dz.Design(objects=objs).stats()["width"], 0, 0, 0
         assert abs(x0 - 60) < 0.5
+
+
+def test_scale_xy_stretches_text_and_shapes():
+    t = dz.text_object("AB", None, 10, origin=(10, 10), color="#000000")
+    x0, y0, x1, y1 = t.bbox()
+    w, h = x1 - x0, y1 - y0
+    t.scale_xy(2.0, 1.0, anchor=(x0, y0))          # stretch width only, from the left edge
+    a0, b0, a1, b1 = t.bbox()
+    assert abs((a1 - a0) - 2 * w) < 0.3 and abs((b1 - b0) - h) < 0.3
+    assert abs(a0 - x0) < 0.2 and abs(b0 - y0) < 0.2
+    assert sum(len(b) for b in t.blocks()) > 0
+    t.scale_xy(0.5, 0.5)                            # proportional shrink keeps the shape
+    c0, d0, c1, d1 = t.bbox()
+    assert abs((c1 - c0) - w) < 0.3 and abs((d1 - d0) - h / 2) < 0.3
+    s = dz.EmbObject(kind="satin", points=[(0, 0), (40, 0)], width=4)
+    s.scale_xy(1.5, 1.5, anchor=(0, 0))
+    assert s.points[-1] == (60, 0) and abs(s.width - 6) < 1e-9
+    f = dz.EmbObject(kind="fill", points=[(0, 0), (20, 0), (20, 10), (0, 10)])
+    f.scale_xy(0.5, 2.0, anchor=(20, 10))
+    assert f.bbox() == (10, -10, 20, 10)

@@ -201,6 +201,36 @@ class EmbObject:
         if self.start is not None:
             self.start = f(self.start)
 
+    def scale_xy(self, sx: float, sy: float, anchor: Optional[Point] = None) -> None:
+        """Resize by sx across and sy down, keeping anchor (default: the centre) in place.
+
+        Widths that run across the stitching (satin width, line width, spacing)
+        follow the average of the two factors."""
+        x0, y0, x1, y1 = self.bbox()
+        ax, ay = anchor if anchor is not None else ((x0 + x1) / 2, (y0 + y1) / 2)
+        f = lambda p: (ax + (p[0] - ax) * sx, ay + (p[1] - ay) * sy)
+        mean = math.sqrt(abs(sx * sy))
+        self.points = [f(p) for p in self.points]
+        self.holes = [[f(p) for p in h] for h in self.holes]
+        self.raw_blocks = [[f(p) for p in b] for b in self.raw_blocks]
+        if self.kind == "satin":
+            self.width *= mean
+        if self.kind == "run" and self.line_width > 0:
+            self.line_width *= mean
+        if self.kind == "run" and self.style() in ("zigzag", "estitch", "cross", "vstitch"):
+            self.spacing *= mean
+        if self.kind == "maskfill" and self.mask is not None:
+            w, h = self.mask.size
+            new_res = self.res * mean
+            if abs(sx - sy) > 1e-6:          # stretched: resample the mask to the new shape
+                nw = max(1, round(w * self.res * sx / new_res))
+                nh = max(1, round(h * self.res * sy / new_res))
+                self.mask = binary_mask(self.mask.convert("L").resize((nw, nh), Image.BILINEAR))
+            self.res = new_res
+            self.origin = f(self.origin)
+        if self.start is not None:
+            self.start = f(self.start)
+
     def rotate(self, degrees: float) -> None:
         x0, y0, x1, y1 = self.bbox()
         c = ((x0 + x1) / 2, (y0 + y1) / 2)
